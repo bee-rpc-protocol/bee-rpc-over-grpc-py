@@ -24,11 +24,22 @@ markers are produced and none are honoured.
 """
 
 import threading
+import time
 import typing
 from collections import deque
 
 from bee_rpc import buffer_pb2
-from bee_rpc.utils import Enviroment
+from bee_rpc.reader import block_exists
+from bee_rpc.utils import CHUNK_SIZE, Enviroment
+
+# How much of the peer's stream waits for the parser at most. The parser takes all of it in
+# one turn, so a call holds at most two times this. A marker behind more bytes than that
+# waits for the parser.
+READ_AHEAD_BYTES = 4 * CHUNK_SIZE
+# What a buffer counts for besides its chunk, so that a stream of markers has a limit too.
+_BUFFER_COST = 1024
+# The longest time that a sender waits for one skip request, in seconds.
+MAX_SKIP_WAIT = 1.0
 
 
 def skip_buffer(block_id: str) -> buffer_pb2.Buffer:
@@ -55,7 +66,11 @@ def skip_buffer(block_id: str) -> buffer_pb2.Buffer:
 def skipped_block_id(buffer: buffer_pb2.Buffer) -> typing.Optional[str]:
     if not buffer.HasField('skip'):
         return None
-    for _hash in buffer.skip.hashes:
+    return _block_id(buffer.skip)
+
+
+def _block_id(block: buffer_pb2.Buffer.Block) -> typing.Optional[str]:
+    for _hash in block.hashes:
         if _hash.type == Enviroment.hash_type:
             return _hash.value.hex()
     return None
@@ -71,6 +86,108 @@ def _is_inert(buffer: buffer_pb2.Buffer) -> bool:
     )
 
 
+class _ReadAhead:
+    """The buffers that a thread took from the peer's stream and the parser did not read yet."""
+
+    def __init__(self, iterator: typing.Iterable) -> None:
+        self.source = iterator
+        self._iterator = iter(iterator)
+        self._changed = threading.Condition()
+        self._buffers: typing.Deque[buffer_pb2.Buffer] = deque()
+        self._size = 0
+        self._running = False   # a thread uses the iterator
+        self.parsing = True     # the parser still wants the buffers
+        self._watching = False  # only the skip requests are of interest
+        self._ended = False
+        self._error: typing.Optional[BaseException] = None
+
+    # The thread that reads the stream.
+
+    def start(self) -> bool:
+        """True if the caller must start a thread: there is none and the stream goes on."""
+        with self._changed:
+            if self._running or self._ended:
+                return False
+            self._running = True
+            return True
+
+    def wait_for_room(self) -> bool:
+        """Wait until the next buffer is wanted. False if the thread must stop."""
+        with self._changed:
+            while self.parsing and self._size >= READ_AHEAD_BYTES:
+                self._changed.wait()
+            self._running = self.parsing or self._watching
+            return self._running
+
+    def fetch(self) -> typing.Tuple[typing.Optional[buffer_pb2.Buffer], typing.Optional[BaseException]]:
+        # The error is caught here, not in the loop of the thread. Thus no frame that is
+        # still active is in its traceback, and `parse_from_buffer` can clear all of them.
+        try:
+            return next(self._iterator), None
+        except StopIteration:
+            return None, None
+        except BaseException as e:
+            return None, e
+
+    def put(self, buffer: buffer_pb2.Buffer) -> None:
+        with self._changed:
+            if self.parsing:
+                self._buffers.append(buffer)
+                self._size += len(buffer.chunk) + _BUFFER_COST
+                self._changed.notify_all()
+
+    def end(self, error: typing.Optional[BaseException]) -> None:
+        with self._changed:
+            self._running, self._ended = False, True
+            # A failed call of grpc is its own error. It refers to this object through its
+            # traceback, so this object must not refer to the call.
+            self.source = self._iterator = None
+            self._error = error
+            if not self.parsing:
+                self._drop_error()
+            self._changed.notify_all()
+
+    def _drop_error(self) -> None:
+        if self._error is not None:
+            self._error.__traceback__ = None
+            self._error = None
+
+    # The parser.
+
+    def take(self) -> typing.Optional[typing.Deque[buffer_pb2.Buffer]]:
+        """All the buffers that wait, at least one, or None at the end of the stream.
+
+        All in one turn: with one lock for each buffer, a stream of small blocks is slower.
+        """
+        with self._changed:
+            while self.parsing and not self._buffers and not self._ended:
+                self._changed.wait()
+            if self._buffers:
+                buffers, self._buffers = self._buffers, deque()
+                self._size = 0
+                self._changed.notify_all()
+                return buffers
+            error, self._error = self._error, None
+        if error is None:
+            return None
+        try:
+            raise error
+        finally:
+            del error
+
+    def stop(self) -> None:
+        """The parser needs no more buffers."""
+        with self._changed:
+            self.parsing = False
+            self._drop_error()
+            self._buffers.clear()
+            self._changed.notify_all()
+
+    def watch(self) -> None:
+        self._watching = True
+        self.stop()
+
+
 class StreamControl:
 
     def __init__(self, enabled: bool = True) -> None:
@@ -78,11 +195,16 @@ class StreamControl:
         self._lock = threading.Lock()
         self._skip: typing.Set[str] = set()          # hashes the PEER asked us to skip
         self._asked: typing.Set[str] = set()         # hashes WE have already asked for
+        # What the sender knows of the peer: when each start marker went out, the longest
+        # time from one to its skip request, and whether to wait for the next request.
+        self._skip_arrived = threading.Condition(self._lock)
+        self._marker_sent: typing.Dict[str, float] = {}
+        self._answer_time: float = 0.0
+        self._expects_skip: bool = False
         self._outbound: typing.Deque[buffer_pb2.Buffer] = deque()
         self._outbound_ready = threading.Event()
         self._sending_done = threading.Event()
-        self._watcher: typing.Optional[threading.Thread] = None
-        self._source: typing.Optional[typing.Iterator] = None
+        self._ahead: typing.Optional[_ReadAhead] = None
 
     # ------------------------------------------------------------------ #
     # Receiver side                                                      #
@@ -111,6 +233,35 @@ class StreamControl:
             return False
         with self._lock:
             return block_id in self._skip
+
+    def marker_sent(self, block_id: str) -> None:
+        """The start marker of a block goes out now."""
+        with self._lock:
+            self._marker_sent[block_id] = time.monotonic()
+
+    def await_skip(self, open_blocks: typing.Sequence[str]) -> None:
+        """Give the peer the time to ask for the skip of the last of `open_blocks`, before
+        the body of it goes out. A request for one of the others ends the wait too.
+
+        The peer learns of the block from the start marker, and the sender can send
+        megabytes before the answer comes back. This waits until the request arrives, or
+        until twice the longest time that the peer needed for an answer in this call.
+
+        A peer that sent no request in this call is not waited for. After a wait that
+        brought no request, the next wait comes only after the peer sends one more. Thus
+        the calls that skip nothing do not become slower, and there is at most one wait in
+        vain for each block that was skipped.
+        """
+        waited = False
+        with self._skip_arrived:
+            while self._expects_skip and self._skip.isdisjoint(open_blocks):
+                left = (self._marker_sent[open_blocks[-1]] + min(2 * self._answer_time, MAX_SKIP_WAIT)
+                        - time.monotonic())
+                if left <= 0:
+                    self._expects_skip = not waited
+                    return
+                waited = True
+                self._skip_arrived.wait(left)
 
     def pending_outbound(self) -> typing.List[buffer_pb2.Buffer]:
         """Everything queued right now, without waiting. Called between yields."""
@@ -163,6 +314,11 @@ class StreamControl:
             return False
         with self._lock:
             self._skip.add(block_id)
+            sent = self._marker_sent.pop(block_id, None)
+            if sent is not None:
+                self._answer_time = max(self._answer_time, time.monotonic() - sent)
+                self._expects_skip = True
+            self._skip_arrived.notify_all()
         return True
 
     def reader(self, iterator: typing.Iterator) -> typing.Generator[buffer_pb2.Buffer, None, None]:
@@ -172,17 +328,70 @@ class StreamControl:
         that also carries payload (nothing produces that today, but the encoding
         allows it) is forwarded with the `skip` field cleared, so that no part of
         the parser ever has to know this field exists.
+
+        A thread reads the stream before the parser needs it, up to
+        `READ_AHEAD_BYTES`. The parser reads, checks and writes the content of each
+        block, and that takes longer than the sender needs to send it. Without the
+        thread, the start marker of a block that we hold waits behind that work, and
+        the sender pushes the block in the meantime.
         """
-        self._source = iterator
         if not self.enabled:
             yield from iterator
             return
-        for buffer in iterator:
+        ahead = _ReadAhead(iterator)
+        self._ahead = ahead
+        self._read(ahead)
+        try:
+            while True:
+                buffers = ahead.take()
+                if buffers is None:
+                    return
+                while buffers:
+                    yield buffers.popleft()
+        finally:
+            ahead.stop()
+
+    def _read(self, ahead: _ReadAhead) -> None:
+        if ahead.start():
+            threading.Thread(target=self._read_loop, args=(ahead,), daemon=True,
+                             name='bee-rpc-stream-control').start()
+
+    def _read_loop(self, ahead: _ReadAhead) -> None:
+        open_blocks: typing.List[str] = []
+        while ahead.wait_for_room():
+            buffer, error = ahead.fetch()
+            if buffer is None:
+                ahead.end(error)
+                del error  # Its traceback can refer to this frame.
+                return
             if self.observe(buffer):
                 if _is_inert(buffer):
                     continue
                 buffer.ClearField('skip')
-            yield buffer
+            if ahead.parsing and buffer.HasField('block'):
+                self._ask_early(buffer.block, open_blocks)
+            ahead.put(buffer)
+            del buffer
+
+    def _ask_early(self, block: buffer_pb2.Buffer.Block, open_blocks: typing.List[str]) -> None:
+        """Ask for the skip of a block that we hold as soon as its start marker arrives.
+
+        The parser asks too, when it gets to the marker: a block can arrive earlier in
+        the same stream and be stored in the meantime.
+        """
+        block_id = _block_id(block)
+        if block_id is None:
+            return
+        if open_blocks and open_blocks[-1] == block_id:
+            open_blocks.pop()
+            return
+        open_blocks.append(block_id)
+        try:
+            held = block_exists(block_id)
+        except Exception:
+            return  # The parser makes the same check and reports the error.
+        if held:
+            self.request_skip(block_id)
 
     def watch(self, iterator: typing.Optional[typing.Iterator] = None) -> None:
         """Keep reading the peer's stream in the background, for skip requests only.
@@ -194,19 +403,14 @@ class StreamControl:
         not keep the process alive, and it swallows the teardown errors a
         cancelled or completed call raises on its request iterator.
         """
-        if not self.enabled or self._watcher is not None:
+        if not self.enabled:
             return
-        source = iterator if iterator is not None else self._source
-        if source is None:
-            return
+        if iterator is not None and (self._ahead is None or self._ahead.source is not iterator):
+            self._ahead = _ReadAhead(iterator)
+        if self._ahead is not None:
+            self._ahead.watch()
+            self._read(self._ahead)
 
-        def _drain():
-            try:
-                for buffer in source:
-                    self.observe(buffer)
-            except Exception:
-                pass
-
-        self._watcher = threading.Thread(target=_drain, daemon=True,
-                                         name='bee-rpc-stream-control')
-        self._watcher.start()
+    def release(self) -> None:
+        """Forget the peer's stream. The call is over, and it must not stay in memory."""
+        self._ahead = None
