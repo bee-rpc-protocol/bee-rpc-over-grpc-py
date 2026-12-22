@@ -83,6 +83,27 @@ A block can contain blocks. A block of this type is stored as a multiblock direc
 - A receiver reads any depth up to `client.MAX_BLOCK_NESTING`, independently of its own `block_depth`. It stores each block in the form that it gets: a directory if the stream frames blocks inside it, a single file if not. Thus, upgrade the receivers before you increase `block_depth` on the senders. An older receiver cannot read a nested stream.
 - The receiver calculates the hash of the expansion of each block and compares it with the block id. If the two are different, it does not store the block and the parse fails. If the receiver already has a nested block, it uses its own copy of that block to calculate the hash of the block that contains it.
 
+### Blocks in the files of the application
+
+By default, the library finds a block only as the file `block_dir + block_id`. An application can already hold the bytes of a block in a file of its own, for example after a header. `resolve_block` (in `modify_env`) tells the library where they are, so a second copy is not necessary:
+
+```python
+from bee_rpc.utils import BlockLocation, modify_env
+
+index = {block_id: BlockLocation(path='/data/document', offset=128, length=4096)}
+modify_env(resolve_block=index.get)
+```
+
+The function gets the block id in hexadecimal. It returns a `BlockLocation`, or `None` if it does not know the block.
+
+- The block directory is first. If the block is there, the library does not call the function.
+- A located block is always a single block, never a multiblock directory.
+- The library only reads the file. It does not write, move or delete it. Do not put the file in `block_dir` or `cache_dir`.
+- The library compares the range with the block id each time that it reads the block. If they are different, the read fails and gives no byte of the range. If the file changes during the read, the read stops before the first piece that is different.
+- The library calls the function from many threads and for each block marker. Make it fast and safe for threads. Return a location only if the file still has the bytes: the receiver tells the sender to skip each block that the function locates.
+- `block_splitter.split_block` does not split a located block. It returns `False`.
+- A later call of `modify_env` without `resolve_block` keeps the function. To remove it, set `Enviroment.resolve_block = None`.
+
 ### Blocks with too much direct content
 
 The direct content of a block is the data that is not in one of its sub-blocks. A protobuf message cannot be larger than 2 GiB. If a sender sends a block flat, the receiver can get a block that it cannot parse. `block_splitter.split_block` corrects this. It reads the expansion of the block as a stream and walks it with the descriptor of the message type. It moves the fields that the caller selects into blocks of their own. The expansion does not change, so the block id does not change.

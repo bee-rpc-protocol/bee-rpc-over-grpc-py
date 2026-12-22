@@ -5,12 +5,13 @@ from typing import Callable, Optional, Sequence, Union, List, Tuple, Dict, Gener
 from bee_rpc.validate_lengths_tree import validate_lengths_tree
 from bee_rpc.utils import METADATA_FILE_NAME, WITHOUT_BLOCK_POINTERS_FILE_NAME, Enviroment, \
     create_lengths_tree, encode_bytes, get_varint_at_position, get_pruned_block_length, getsize, \
-    block_pointer, block_pointer_length, expanded_index, expanded_starts
+    block_pointer, block_pointer_length, expanded_index, expanded_starts, \
+    BlockLocation, locate_block
 
 
 def compute_wbp_lengths(
         tree: Dict[int, Union[Dict, str]],
-        file_list: List[str],
+        file_list: List[Union[str, BlockLocation]],
         pointer_lengths: Dict[int, int],
         starts: Optional[Sequence[int]] = None,
 ) -> Dict[int, int]:
@@ -26,7 +27,7 @@ def compute_wbp_lengths(
     if starts is None:
         starts = expanded_starts(file_list)
 
-    def __rec_compute_wbp_lengths(_tree: Dict[int, Union[Dict, str]], _file_list: List[str]) \
+    def __rec_compute_wbp_lengths(_tree: Dict[int, Union[Dict, str]], _file_list: List[Union[str, BlockLocation]]) \
             -> Dict[int, Tuple[int, int]]:  # Tuple is wbp length and augmented pruned length.
         lengths: Dict[int, Tuple[int, int]] = {}
         for key, value in _tree.items():
@@ -135,7 +136,8 @@ def set_varint_value(
 def regenerate_buffer(
         lengths: Dict[int, int],
         buffer: List[Union[bytes, str]],
-        omit_types: bool = False
+        omit_types: bool = False,
+        starts: Optional[Sequence[int]] = None,
 ) -> Generator[bytes, None, None]:
     """
     Replace real lengths with wbp lengths.
@@ -143,11 +145,16 @@ def regenerate_buffer(
     `omit_types` writes the compressed pointer form, for a stored object that has an
     ancestor to inherit its hash types from. False -- the default -- spells them out,
     which is what the top of a stored tree must do.
+
+    `starts`, if given, is where each entry of `buffer` starts in the expanded stream.
+    It is necessary if a path in `buffer` only names a block that `resolve_block`
+    locates: there is no file at that path to measure.
     """
     # Measured once, before anything is rewritten. Going from the last position to the
     # first, a rewrite only ever changes the length of the entry it is in, past the
     # positions still to come; where each entry starts stays where it was.
-    starts: List[int] = expanded_starts(buffer)
+    if starts is None:
+        starts = expanded_starts(buffer)
     for varint_pos, new_value in sorted(lengths.items(), key=lambda x: x[0], reverse=True):
         set_varint_value(
                 varint_pos=varint_pos,
@@ -192,7 +199,7 @@ def generate_wbp_file(
     blocks: Dict[str, List[List[int]]] = {}
     pointer_lengths: Dict[int, int] = {}
     buffer: List[Union[bytes, str]] = []
-    file_list: List[str] = []
+    file_list: List[Union[str, BlockLocation]] = []
     for e in _json:
         if type(e) == int:
             file_list.append(dirname + '/' + str(e))
@@ -224,7 +231,8 @@ def generate_wbp_file(
             
             block_name = e[0]
             block_lengths = e[1]
-            file_list.append(Enviroment.block_dir + block_name)
+            # `file_list` says where the bytes are. `buffer` only names the block.
+            file_list.append(locate_block(block_name) or Enviroment.block_dir + block_name)
             buffer.append(Enviroment.block_dir + block_name)
 
             if block_name not in blocks: blocks[block_name] = [block_lengths]
@@ -259,5 +267,5 @@ def generate_wbp_file(
 
     debug("Write wbp file")
     with open(dirname + '/' + WITHOUT_BLOCK_POINTERS_FILE_NAME, 'wb') as f:
-        for c in regenerate_buffer(recalculated_lengths, buffer, omit_types=omit_types):
+        for c in regenerate_buffer(recalculated_lengths, buffer, omit_types=omit_types, starts=starts):
             f.write(c)

@@ -8,8 +8,8 @@ from bee_rpc import buffer_pb2
 from google.protobuf.message import Message, DecodeError
 
 from bee_rpc.client import generate_random_dir, block_exists, move_to_block_dir, copy_to_block_dir
-from bee_rpc.reader import read_multiblock_directory
-from bee_rpc.utils import Enviroment, CHUNK_SIZE, METADATA_FILE_NAME, WITHOUT_BLOCK_POINTERS_FILE_NAME, \
+from bee_rpc.reader import read_block
+from bee_rpc.utils import Enviroment, CHUNK_SIZE, METADATA_FILE_NAME, WITHOUT_BLOCK_POINTERS_FILE_NAME, locate_block, \
     get_file_hash, create_lengths_tree, encode_bytes, get_expanded_block_length, \
     block_id_from_pointer, block_pointer, is_repeated_message_field
 
@@ -116,7 +116,7 @@ def get_block_length(block_id: str) -> int:
     being stored as one block of its own instead of inlined). Both shapes are
     measurable; the directory one is the sum of its own expansion.
     """
-    if os.path.isfile(Enviroment.block_dir + block_id) or os.path.isdir(Enviroment.block_dir + block_id):
+    if block_exists(block_id):
         return get_expanded_block_length(block_name=block_id)
     else:
         raise Exception('gRPCbb: error on compute_real_lengths, block does not in block registry. '
@@ -417,11 +417,12 @@ def generate_id(buffers: List[bytes], block_ids: List[str]) -> bytes:
             hash_id.update(buffer)
         if block_id:
             block_path: str = Enviroment.block_dir + block_id
-            if os.path.isdir(block_path):
+            if not os.path.isfile(block_path):
                 # A multiblock directory block has no single file to read: what it
                 # contributes to the id is the stream it expands to, the same bytes
-                # a reader would see in its place.
-                for piece in read_multiblock_directory(directory=block_path, ignore_blocks=True):
+                # a reader would see in its place. For a block that `resolve_block`
+                # locates, this reads and checks its range only.
+                for piece in read_block(block_id=block_id, ignore_blocks=True):
                     hash_id.update(piece)
             else:
                 with BufferedReader(open(block_path, 'rb')) as f:
@@ -531,9 +532,6 @@ def get_recursive_block_length(block_id: str, cache: Dict[str, int]) -> int:
     cache[block_id] = -1
 
     block_path = Enviroment.block_dir + block_id
-    if not os.path.exists(block_path):
-        raise Exception(f'gRPCbb: Block not found: {block_path}')
-
     if os.path.isdir(block_path):
         # A multiblock directory block states its own structure in its `_.json`;
         # there is nothing to open and re-parse, and open() would raise
@@ -542,9 +540,16 @@ def get_recursive_block_length(block_id: str, cache: Dict[str, int]) -> int:
         cache[block_id] = total_real_length
         return total_real_length
 
+    location = locate_block(block_id)
+    if location is None:
+        raise Exception(f'gRPCbb: Block not found: {block_path}')
+
     try:
-        with open(block_path, 'rb') as f:
-            content = f.read()
+        if location.path == block_path:
+            with open(block_path, 'rb') as f:
+                content = f.read()
+        else:
+            content = b''.join(read_block(block_id=block_id))
 
         inner_object = buffer_pb2.Buffer()
         inner_object.ParseFromString(content)
@@ -562,7 +567,7 @@ def get_recursive_block_length(block_id: str, cache: Dict[str, int]) -> int:
         )
 
     except DecodeError:
-        total_real_length = os.path.getsize(block_path)
+        total_real_length = location.length
 
     cache[block_id] = total_real_length
     return total_real_length

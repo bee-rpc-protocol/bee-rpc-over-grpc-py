@@ -179,6 +179,13 @@ del _factory
 
 ## Enviroment ##
 
+class BlockLocation(typing.NamedTuple):
+    """The bytes of a single block: `length` bytes of the file `path`, from `offset`."""
+    path: str
+    offset: int
+    length: int
+
+
 class Enviroment(type):
     # Using singleton pattern
     _instances = {}
@@ -193,6 +200,9 @@ class Enviroment(type):
     # by default; `modify_env(hash_factory=...)` changes both together.
     hash_factory: HashFactory = hashlib.sha3_256
     hash_type: bytes = hash_type_of(hashlib.sha3_256)
+    # The place of the bytes of a block that is not in block_dir, or None. The library
+    # calls it from many threads, and only reads the file that it gives.
+    resolve_block: typing.Optional[typing.Callable[[str], typing.Optional[BlockLocation]]] = None
 
     def __call__(cls):
         if cls not in cls._instances:
@@ -209,10 +219,13 @@ def modify_env(
         hash_factory:        typing.Optional[HashFactory]   = None,
         block_depth:         typing.Optional[int]           = None,
         block_dir:           typing.Optional[str]           = None,
-        skip_wbp_generation: bool                           = False
+        skip_wbp_generation: bool                           = False,
+        resolve_block:       typing.Optional[typing.Callable[[str], typing.Optional[BlockLocation]]] = None
 ):
     """Configure the environment. `hash_factory` selects the algorithm blocks are
-    addressed by; `hash_type` selects one already registered, by its identifier."""
+    addressed by; `hash_type` selects one already registered, by its identifier.
+    `resolve_block` gives the place of a block that is not in `block_dir`; a call
+    without it keeps the function that is set."""
     if cache_dir: Enviroment.cache_dir = cache_dir + 'grpcbigbuffer/'
     if mem_manager: Enviroment.mem_manager = mem_manager
 
@@ -231,6 +244,18 @@ def modify_env(
     if block_depth: Enviroment.block_depth = block_depth
     if block_dir: Enviroment.block_dir = block_dir
     Enviroment.skip_wbp_generation = skip_wbp_generation
+    if resolve_block is not None: Enviroment.resolve_block = resolve_block
+
+
+def locate_block(block_id: str) -> typing.Optional[BlockLocation]:
+    """The single block `block_id`: its file in block_dir (offset 0, full size), else what
+    `resolve_block` gives, else None. A multiblock directory is not a single block: None."""
+    path = Enviroment.block_dir + block_id
+    if os.path.isfile(path):
+        return BlockLocation(path=path, offset=0, length=os.path.getsize(path))
+    if os.path.isdir(path) or Enviroment.resolve_block is None:
+        return None
+    return Enviroment.resolve_block(block_id)
 
 
 ## Hash types ##
@@ -397,8 +422,9 @@ def encode_bytes(n: int) -> bytes:
     return buf
 
 
-def entries_of_multiblock_directory(directory: str) -> typing.List[str]:
-    """The ordered list of paths a multiblock directory expands to.
+def entries_of_multiblock_directory(directory: str) -> typing.List[typing.Union[str, BlockLocation]]:
+    """The ordered list of entries a multiblock directory expands to: a path for a part
+    or for a multiblock directory block, a `BlockLocation` for a single block.
 
     The same shape as the `file_list` `block_driver.generate_wbp_file` builds:
     the directory's own parts, interleaved with the blocks it points at.
@@ -407,23 +433,30 @@ def entries_of_multiblock_directory(directory: str) -> typing.List[str]:
         _json = json.load(f)
     return [
         os.path.join(directory, str(e)) if type(e) == int
-        else os.path.join(Enviroment.block_dir, e[0])
+        else locate_block(e[0]) or os.path.join(Enviroment.block_dir, e[0])
         for e in _json
     ]
 
 
-def expanded_starts(entries: typing.Sequence[typing.Union[str, bytes]]) -> typing.List[int]:
+def expanded_starts(entries: typing.Sequence[typing.Union[str, bytes, BlockLocation]]) -> typing.List[int]:
     """Where each entry starts in the expanded stream, followed by where the stream ends.
 
     An entry is a path, measured with `getsize` (a multiblock directory by its whole
-    expansion), or bytes already in memory, measured by their length. Each entry is
+    expansion), a `BlockLocation`, which states its length, or bytes already in memory,
+    measured by their length. Each entry is
     measured once: a caller that looks up many positions in the same list passes this
     to `seek_expanded_position` instead of having every lookup measure the entries
     before it again, which made those callers quadratic in the number of entries.
     """
     starts: typing.List[int] = [0]
     for entry in entries:
-        starts.append(starts[-1] + (len(entry) if isinstance(entry, bytes) else getsize(entry)))
+        if isinstance(entry, BlockLocation):
+            length = entry.length
+        elif isinstance(entry, bytes):
+            length = len(entry)
+        else:
+            length = getsize(entry)
+        starts.append(starts[-1] + length)
     return starts
 
 
@@ -439,7 +472,7 @@ def expanded_index(position: int, starts: typing.Sequence[int]) -> int:
 
 def seek_expanded_position(
         position: int,
-        file_list: typing.List[str],
+        file_list: typing.List[typing.Union[str, BlockLocation]],
         starts: typing.Optional[typing.Sequence[int]] = None,
 ) -> typing.Tuple[str, int]:
     """Map a position in the expanded stream onto (single file, offset within it).
@@ -450,7 +483,8 @@ def seek_expanded_position(
     couple of hundred bytes standing in for however much content the block holds,
     silently shifting every position past it. And a position landing inside such a
     block resolves against that block's own entries, to any depth, rather than
-    reaching an `open()` that would raise IsADirectoryError.
+    reaching an `open()` that would raise IsADirectoryError. For a `BlockLocation`,
+    the offset is the one in its file, not the one in its range.
 
     `starts`, if given, is `expanded_starts(file_list)`, so that the entries are not
     measured again for this lookup.
@@ -458,8 +492,10 @@ def seek_expanded_position(
     if starts is None:
         starts = expanded_starts(file_list)
     index: int = expanded_index(position, starts)
-    path: str = file_list[index]
+    path: typing.Union[str, BlockLocation] = file_list[index]
     remaining: int = position - starts[index]
+    if isinstance(path, BlockLocation):
+        return path.path, path.offset + remaining
     if os.path.isdir(path):
         return seek_expanded_position(remaining, entries_of_multiblock_directory(path))
     return path, remaining
@@ -502,7 +538,8 @@ def get_expanded_block_length(block_name: str, _seen: typing.Optional[typing.Set
 
     path = os.path.join(Enviroment.block_dir, block_name)
     if not os.path.isdir(path):
-        return os.path.getsize(path)
+        location = locate_block(block_name)
+        return location.length if location else os.path.getsize(path)
 
     # `_seen` is the recursion *stack*, not a set of everything already measured:
     # deduplicated storage means one block is legitimately referenced many times

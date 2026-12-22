@@ -3,11 +3,13 @@ import json
 import os
 import shutil
 from io import BufferedReader
-from typing import Callable, Generator, Union, Tuple
+from itertools import zip_longest
+from typing import Callable, Generator, List, Optional, Union, Tuple
 
 from google.protobuf.message import DecodeError
 from bee_rpc import buffer_pb2
-from bee_rpc.utils import Signal, CHUNK_SIZE, METADATA_FILE_NAME, Enviroment, block_pointer
+from bee_rpc.utils import Signal, CHUNK_SIZE, METADATA_FILE_NAME, Enviroment, block_pointer, \
+    BlockLocation, locate_block
 
 
 def block_exists(block_id: str, is_dir: bool = False, debug: Callable[[str], None] = lambda s: None) -> bool|Tuple[bool, bool]:
@@ -15,6 +17,7 @@ def block_exists(block_id: str, is_dir: bool = False, debug: Callable[[str], Non
     This is a very bad pattern.    
     If is_dir is False, returns if if the file or directory block_id exists. 
     If is_dir is True, return if exists and if is a directory or not.
+    A block that only `Enviroment.resolve_block` finds exists, and is not a directory.
     
     TODO Should be two separate functions.
     """
@@ -22,6 +25,8 @@ def block_exists(block_id: str, is_dir: bool = False, debug: Callable[[str], Non
     try:
         f: bool = os.path.isfile(Enviroment.block_dir + block_id)
         d: bool = os.path.isdir(Enviroment.block_dir + block_id)
+        if not f and not d:
+            f = locate_block(block_id) is not None
     except Exception as e:
         raise Exception(
             'gRPCbb error checking block: ' + str(e) + " " + str(Enviroment.block_dir) + " " + str(
@@ -30,17 +35,21 @@ def block_exists(block_id: str, is_dir: bool = False, debug: Callable[[str], Non
     return f or d if not is_dir else (f or d, d)
 
 
-def read_file_by_chunks(filename: str, signal: Signal = None, debug: Callable[[str], None] = lambda s: None) -> Generator[bytes, None, None]:
+def read_file_by_chunks(filename: str, signal: Signal = None, debug: Callable[[str], None] = lambda s: None,
+                        offset: int = 0, length: Optional[int] = None) -> Generator[bytes, None, None]:
+    """Stream `length` bytes of a file from `offset`, or all the bytes from there if None."""
     debug(f"Read file by chunks {filename}")
     if not signal: signal = Signal(exist=False)
     signal.wait()
     try:
         with BufferedReader(open(filename, 'rb')) as f:
+            if offset: f.seek(offset)
             while True:
                 f.flush()
                 signal.wait()
-                piece: bytes = f.read(CHUNK_SIZE)
+                piece: bytes = f.read(CHUNK_SIZE if length is None else min(CHUNK_SIZE, length))
                 if len(piece) == 0: return
+                if length is not None: length -= len(piece)
                 yield piece
     except Exception as e:
         debug(f"Exception on read file by chunks: {e}")
@@ -104,7 +113,8 @@ def read_multiblock_directory(directory: str, delete_directory: bool = False, ig
         shutil.rmtree(directory)
 
 
-def _verify_single_file_block(path: str, block_id: str) -> None:
+def _verify_single_file_block(location: BlockLocation, block_id: str,
+                              piece_digests: Optional[List[bytes]] = None) -> None:
     """Fail closed before a block's bytes enter a serialized stream.
 
     A single-file block is content-addressed: its id is its bytes under the algorithm
@@ -115,20 +125,57 @@ def _verify_single_file_block(path: str, block_id: str) -> None:
     the short/empty content into the buffer with NO error — producing a `.bee`/stream
     that carries the Buffer.Block marker but little or no payload ("has Block() but no
     blocks"). Verify the content hash up front and raise instead of emitting garbage.
+
+    Only the range of `location` is read. `piece_digests`, if given, gets the hash of
+    each piece of CHUNK_SIZE bytes, so that a second read can be compared with this one.
     """
     hasher = Enviroment.hash_factory()
-    with open(path, 'rb') as f:
-        while True:
-            piece = f.read(CHUNK_SIZE)
+    remaining: int = location.length
+    with open(location.path, 'rb') as f:
+        f.seek(location.offset)
+        while remaining > 0:
+            piece = f.read(min(CHUNK_SIZE, remaining))
             if not piece:
                 break
+            remaining -= len(piece)
             hasher.update(piece)
+            if piece_digests is not None:
+                piece_digests.append(_digest(piece))
     if hasher.hexdigest() != block_id:
         raise Exception(
             'gRPCbb: block content hash mismatch for ' + block_id
-            + ' (got ' + hasher.hexdigest() + ', ' + str(os.path.getsize(path))
+            + ' (got ' + hasher.hexdigest() + ', ' + str(location.length)
             + ' bytes) — refusing to serialize a corrupt/truncated block.'
         )
+    if remaining:
+        raise Exception(
+            'gRPCbb: the location of block ' + block_id + ' states ' + str(location.length)
+            + ' bytes, but its file does not hold that range.'
+        )
+
+
+def _digest(piece: bytes) -> bytes:
+    hasher = Enviroment.hash_factory()
+    hasher.update(piece)
+    return hasher.digest()
+
+
+def _read_resolved_block(location: BlockLocation, block_id: str) -> Generator[bytes, None, None]:
+    """Stream a block from a file of the application.
+
+    The application can replace that file after the check of the hash, and a slow
+    reader makes that interval long. Thus each piece is compared with the piece that
+    was checked before it goes out.
+    """
+    checked: List[bytes] = []
+    _verify_single_file_block(location, block_id, piece_digests=checked)
+    for piece, digest in zip_longest(
+            read_file_by_chunks(filename=location.path, offset=location.offset, length=location.length),
+            checked
+    ):
+        if piece is None or _digest(piece) != digest:
+            raise Exception('gRPCbb: the file of block ' + block_id + ' changed during the read.')
+        yield piece
 
 
 def read_block(block_id: str, debug: Callable[[str], None] = lambda s: None, ignore_blocks: bool = True, _depth: int = 1) -> Generator[Union[bytes, buffer_pb2.Buffer.Block], None, None]:
@@ -141,17 +188,21 @@ def read_block(block_id: str, debug: Callable[[str], None] = lambda s: None, ign
     bytes -- and had to filter them out to write or hash the result. The bytes
     were right once filtered, but no caller could take the contract at its word.
     """
-    b, d = block_exists(block_id=block_id, is_dir=True, debug=debug)
-    debug(f"Reading block {block_id}. block exists -> {b, d}")
-    if b and not d:
+    path: str = Enviroment.block_dir + block_id
+    location: Optional[BlockLocation] = locate_block(block_id)
+    debug(f"Reading block {block_id}. location -> {location}")
+    if location is not None and location.path == path:
         # Verify integrity before yielding any bytes; a bad block must abort the
         # stream, not silently produce a payload-less Block() marker.
-        _verify_single_file_block(Enviroment.block_dir + block_id, block_id)
-        yield from read_file_by_chunks(filename=Enviroment.block_dir + block_id)
+        _verify_single_file_block(location, block_id)
+        yield from read_file_by_chunks(filename=path)
 
-    elif d:
+    elif location is not None:
+        yield from _read_resolved_block(location, block_id)
+
+    elif os.path.isdir(path):
         yield from read_multiblock_directory(
-            directory=Enviroment.block_dir + block_id,
+            directory=path,
             ignore_blocks=ignore_blocks,
             _depth=_depth
         )
