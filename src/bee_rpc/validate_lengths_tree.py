@@ -1,12 +1,12 @@
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
-from bee_rpc.utils import LengthsValidationError, expanded_starts, get_varint_at_position, \
+from bee_rpc.utils import BlockLocation, LengthsValidationError, expanded_starts, get_varint_at_position, \
     get_pruned_block_length
 
 
 def validate_lengths_tree(
         blocks: Dict[str, List[List[int]]],
-        file_list: List[str],
+        file_list: List[Union[str, BlockLocation]],
         pointer_lengths: Dict[int, int],
         debug: Callable[[str], None] = lambda s: None,
         starts: Optional[Sequence[int]] = None,

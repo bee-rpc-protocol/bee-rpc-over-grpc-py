@@ -27,7 +27,7 @@ from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from bee_rpc.block_driver import generate_wbp_file
 from bee_rpc.reader import read_block, block_exists
 from bee_rpc.utils import Enviroment, MAX_DIR, METADATA_FILE_NAME, CHUNK_SIZE, \
-    BlockIdMismatch
+    BlockIdMismatch, locate_block
 
 # The largest message protobuf parses: its sizes are signed 32-bit.
 PROTOBUF_LIMIT = 2 ** 31 - 1
@@ -43,7 +43,8 @@ def direct_content_size(block_id: str) -> int:
     """The bytes of a block that are not inside one of its sub-blocks."""
     path = Enviroment.block_dir + block_id
     if not os.path.isdir(path):
-        return os.path.getsize(path)
+        location = locate_block(block_id)
+        return location.length if location else os.path.getsize(path)
     with open(os.path.join(path, METADATA_FILE_NAME)) as f:
         return sum(os.path.getsize(os.path.join(path, str(e)))
                    for e in json.load(f) if isinstance(e, int))
@@ -203,17 +204,23 @@ def split_block(
     `generate_wbp_file`: pass the types of the pointer that names the block for the
     compressed pointer form a nested block stores.
 
-    False when the block was within `limit` and was left as it was. Raises
+    False when the block was within `limit` and was left as it was. Also False for a
+    block that only `resolve_block` locates: the result replaces the stored block, and
+    the library does not write the file of the application. Raises
     SplitError when the policy does not bring it within `limit`, and
     BlockIdMismatch when the stored block does not hash to its id; the block is
     left as it was in both cases.
     """
+    final = Enviroment.block_dir + block_id
+    location = locate_block(block_id)
+    if location is not None and location.path != final:
+        return False
+
     size = direct_content_size(block_id)
     if size <= limit:
         return False
     debug(f"Block {block_id} holds {size} bytes outside its sub-blocks; splitting it.")
 
-    final = Enviroment.block_dir + block_id
     tmp = final + '.tmp-' + str(randint(0, MAX_DIR))
     os.makedirs(tmp)
     try:

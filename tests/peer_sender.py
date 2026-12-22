@@ -4,11 +4,15 @@
 `Enviroment` is process wide, so two ends in one process share one `__block__`
 and the receiver always holds whatever is sent. Here the sender has its own.
 
-    python tests/peer_sender.py <cache_dir> <block_dir> <block_depth> <object_dir>
+    python tests/peer_sender.py <cache_dir> <block_dir> <block_depth> <object_dir> [<locations>]
+
+`<locations>` is a JSON file, {block_id: [path, offset, length]}: the blocks that
+this peer has only through `resolve_block`.
 
 Prints the port it listens on, then serves `<object_dir>` to every call until
 stdin closes.
 """
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,7 +21,7 @@ import grpc
 from bee_rpc import buffer_pb2
 from bee_rpc.client import parse_from_buffer, serialize_to_buffer
 from bee_rpc.control import StreamControl
-from bee_rpc.utils import Dir, modify_env
+from bee_rpc.utils import BlockLocation, Dir, modify_env
 
 SERVICE, METHOD = 'bee.WireHarness', 'Exchange'
 
@@ -25,6 +29,10 @@ SERVICE, METHOD = 'bee.WireHarness', 'Exchange'
 def main():
     cache_dir, block_dir, depth, object_dir = sys.argv[1:5]
     modify_env(cache_dir=cache_dir, block_dir=block_dir, block_depth=int(depth))
+    if len(sys.argv) > 5:
+        with open(sys.argv[5]) as f:
+            locations = {k: BlockLocation(*v) for k, v in json.load(f).items()}
+        modify_env(resolve_block=locations.get)
 
     def handler(request_iterator, context):
         control = StreamControl()
