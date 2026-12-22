@@ -123,6 +123,15 @@ def get_block_length(block_id: str) -> int:
                         + Enviroment.block_dir + block_id)
 
 
+def get_serialized_length(value: Union[bytes, str]) -> int:
+    """The number of bytes that this field value has in the serialized message.
+
+    Protobuf writes a string field as UTF-8. Thus the length of a text is its number
+    of bytes, not its number of characters.
+    """
+    return len(value.encode('utf-8')) if isinstance(value, str) else len(value)
+
+
 def search_on_message_real(
         message: Message,
         pointers: List[int],
@@ -203,8 +212,9 @@ def search_on_message_real(
             real_position += 1 + len(encode_bytes(block_length)) + block_length
 
         elif type(value) == bytes or type(value) == str:
-            position += 1 + len(encode_bytes(len(value))) + len(value)
-            real_position += 1 + len(encode_bytes(len(value))) + len(value)
+            length: int = get_serialized_length(value)
+            position += 1 + len(encode_bytes(length)) + length
+            real_position += 1 + len(encode_bytes(length)) + length
 
         else:
             try:
@@ -288,7 +298,8 @@ def search_on_message(
             position += 1 + len(encode_bytes(len(value))) + len(value)
 
         elif type(value) == bytes or type(value) == str:
-            position += 1 + len(encode_bytes(len(value))) + len(value)
+            length: int = get_serialized_length(value)
+            position += 1 + len(encode_bytes(length)) + length
 
         else:
             try:
