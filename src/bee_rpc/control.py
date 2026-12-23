@@ -234,7 +234,9 @@ class StreamControl:
 
     def __init__(self, enabled: bool = True) -> None:
         self.enabled: bool = enabled
-        self._lock = threading.Lock()
+        # Reentrant: a garbage collection can start while a thread holds the lock, and end a
+        # dropped `client_grpc` generator of this control. That calls `finish_sending`.
+        self._lock = threading.RLock()
         self._skip: typing.Set[str] = set()          # hashes the PEER asked us to skip
         self._asked: typing.Set[str] = set()         # hashes WE have already asked for
         # What the sender knows of the peer: when each start marker went out, and the longest
@@ -249,7 +251,7 @@ class StreamControl:
         # state, and both change under the lock. Thus no signal is lost.
         self._outbound_changed = threading.Condition(self._lock)
         self._woken = False
-        self._sending_done = threading.Event()
+        self._sending_done = False
         self._ahead: typing.Optional[_ReadAhead] = None
 
     # ------------------------------------------------------------------ #
@@ -357,11 +359,11 @@ class StreamControl:
 
     def finish_sending(self) -> None:
         """No more of our own output is coming; a holding generator may end."""
-        self._sending_done.set()
+        self._sending_done = True
         self.wake()
 
     def sending_finished(self) -> bool:
-        return self._sending_done.is_set()
+        return self._sending_done
 
     # ------------------------------------------------------------------ #
     # Plumbing                                                           #
@@ -394,6 +396,9 @@ class StreamControl:
         `READ_AHEAD_BYTES`. The parser checks and writes such a chunk, and that takes longer
         than the sender needs to send it. Without the thread, the start marker of a block
         that we hold waits behind that work, and the sender pushes the block in the meantime.
+
+        The thread can thus take Buffers that the parser does not use. Do not read `iterator`
+        in another place after this.
         """
         if not self.enabled:
             yield from iterator

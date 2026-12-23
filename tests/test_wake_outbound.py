@@ -121,10 +121,26 @@ class Wake(Base):
         wait.assert_called()
 
 
+class FinishInTheLock(Base):
+
+    def test_a_collection_that_ends_the_generator_does_not_block_the_thread(self):
+        # The collection runs `finish_sending` on a thread that already holds the lock.
+        def finish():
+            with self.control._lock:
+                self.control.finish_sending()
+
+        thread = threading.Thread(target=finish, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), 'the thread blocked on its own lock')
+        self.assertTrue(self.control.sending_finished())
+        self.assertIsNone(self.next())
+
+
 class NoLostRequest(Base):
 
     def setUp(self):
-        with mock.patch.object(control_module.threading, 'Lock', LockWithAStep):
+        with mock.patch.object(control_module.threading, 'RLock', LockWithAStep):
             self.control = StreamControl()
 
     def test_a_request_just_after_next_outbound_finds_the_queue_empty(self):
