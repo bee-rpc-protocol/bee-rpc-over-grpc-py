@@ -296,6 +296,11 @@ class StreamControl:
     # Sender side                                                        #
     # ------------------------------------------------------------------ #
 
+    def asked_for(self, block_id: str) -> bool:
+        """Whether we asked the peer to skip `block_id` in this call."""
+        with self._lock:
+            return block_id in self._asked
+
     def should_skip(self, block_id: typing.Optional[str]) -> bool:
         if not self.enabled or not block_id:
             return False

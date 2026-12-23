@@ -193,7 +193,13 @@ def read_block(block_id: str, debug: Callable[[str], None] = lambda s: None, ign
         # Verify integrity before yielding any bytes; a bad block must abort the
         # stream, not silently produce a payload-less Block() marker.
         _verify_single_file_block(location, block_id)
-        yield from read_file_by_chunks(filename=path)
+        size = 0
+        for piece in read_file_by_chunks(filename=path):
+            size += len(piece)
+            yield piece
+        if size != location.length:
+            # `read_file_by_chunks` ends with no error if the file is not there any more.
+            raise Exception('gRPCbb: the file of block ' + block_id + ' changed during the read.')
 
     elif location is not None:
         yield from _read_resolved_block(location, block_id)

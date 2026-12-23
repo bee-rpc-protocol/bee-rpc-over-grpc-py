@@ -810,6 +810,23 @@ def parse_from_buffer(
         debug(f"Starting parse_message for message_field: {message_field}")
         all_buffer: Union[bytes, bytearray] = b''
         in_block: typing.Optional[str] = None
+        # The open blocks that we do not hold, and where the content of each one starts.
+        received: List[typing.Tuple[str, int]] = []
+
+        def check_received() -> None:
+            # We held the block when we asked for its skip, and something deleted it before
+            # the parser got to it. The sender did not send it, or sent only a part of it.
+            block_id, start = received.pop()
+            if control is None or not control.asked_for(block_id):
+                return
+            hasher = Enviroment.hash_factory()
+            with memoryview(all_buffer) as content:
+                hasher.update(content[start:])
+            if hasher.hexdigest() != block_id:
+                raise BlockIdMismatch(
+                    'bee-rpc: block %s was deleted after the request for its skip, and the '
+                    'stream does not have its content.' % block_id)
+
         for b in parser_iterator(
                 request_iterator_obj=_request_iterator,
                 signal_obj=_signal,
@@ -820,7 +837,12 @@ def parse_from_buffer(
                 if block_id == in_block:
                     debug(f"Exiting block {block_id}")
                     in_block = None
-                elif not in_block and block_exists(block_id=block_id):
+                elif in_block:
+                    pass
+                elif received and received[-1][0] == block_id:
+                    # Its end marker, also if another call stored the block in the meantime.
+                    check_received()
+                elif block_exists(block_id=block_id):
                     debug(f"Entering existing block {block_id}")
                     in_block = block_id
                     debug("Reading existing blocks")
@@ -828,12 +850,16 @@ def parse_from_buffer(
                         if type(piece) is bytes:
                             all_buffer = _add_piece(all_buffer, piece)
                     continue
+                else:
+                    received.append((block_id, len(all_buffer)))
 
             if not in_block:
                 debug(f"Adding chunk of size {len(b.chunk)}")
                 all_buffer = _add_piece(all_buffer, b.chunk)
                 debug(f"Total buffer size: {len(all_buffer)}")
 
+        while received:  # The end marker of the outermost block does not come here.
+            check_received()
         debug(f"Finished accumulating buffer. Total size: {len(all_buffer)}")
         if len(all_buffer) == 0:
             debug("Empty buffer, raising EmptyBufferException")

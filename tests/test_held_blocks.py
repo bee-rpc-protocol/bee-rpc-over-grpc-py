@@ -18,11 +18,13 @@ import tracemalloc
 import unittest
 from unittest import mock
 
-from bee_rpc import buffer_pb2, client as client_module, control as control_module
+from bee_rpc import buffer_pb2, client as client_module, control as control_module, \
+    reader as reader_module
 from bee_rpc.client import parse_from_buffer
 from bee_rpc.control import BYTES_FOR_A_SMALL_BUFFER, LARGE_CHUNK_BYTES, StreamControl, \
     skipped_block_id
-from bee_rpc.utils import BlockLocation, CHUNK_SIZE, Enviroment, block_pointer, modify_env
+from bee_rpc.reader import read_block
+from bee_rpc.utils import BlockIdMismatch, BlockLocation, CHUNK_SIZE, Enviroment, block_pointer, modify_env
 
 LIMIT_SECONDS = 20
 LARGE = 4 * CHUNK_SIZE
@@ -230,6 +232,90 @@ class TheThread(Base):
             self.assertLessEqual(len(taken), rest + 2 * limit + 1)
         self.assertEqual(rest, 20)
         self.assert_no_thread()
+
+
+class ABlockThatIsDeletedAfterTheRequest(Base):
+    """A message never comes out with an error in its content and no exception."""
+    CONTENT = b'text' * 100
+
+    def exchange(self, before, body, memory=True):
+        """The bytes `before`, the block with `body`, and `tail`. The block goes away as soon as
+        its skip is requested. If `before` is None, a large held block is before it."""
+        block_id, blocks, asked = self.hold(self.CONTENT), self.blocks, []
+
+        class Control(StreamControl):
+            def request_skip(self, wanted):
+                super().request_skip(wanted)
+                if wanted == block_id and os.path.exists(blocks + block_id):
+                    os.remove(blocks + block_id)
+                    asked.append(wanted)
+
+        self.control = Control()
+        held = before is None
+        content = b'\1' * LARGE if held else before
+        first = self.hold(content) if held else None
+        outer = hashlib.sha3_256(content + self.CONTENT + b'tail').hexdigest()
+
+        def source():
+            yield marker(outer)
+            if held:
+                yield marker(first)
+                yield marker(first)
+            else:
+                yield chunk(content)
+            yield marker(block_id)
+            for piece in body:
+                yield chunk(piece)
+            yield marker(block_id)
+            yield chunk(b'tail')
+            yield marker(outer)
+        try:
+            return content + self.CONTENT + b'tail', self.parse(source(), memory)
+        finally:
+            self.assertEqual(asked, [block_id])
+            self.assert_no_thread()
+
+    def test_the_sender_did_not_send_all_of_it(self):
+        for before in (None, b'\1' * LARGE, b'small'):
+            for body in ([], [self.CONTENT[:40]]):
+                for memory in (True, False):
+                    with self.subTest(held=before is None, size=len(before or b''),
+                                      body=len(body), memory=memory):
+                        with self.assertRaises(BlockIdMismatch):
+                            self.exchange(before, body, memory)
+
+    def test_the_sender_sent_all_of_it(self):
+        for before in (None, b'\1' * LARGE, b'small'):
+            with self.subTest(held=before is None, size=len(before or b'')):
+                expected, got = self.exchange(before, [self.CONTENT[:40], self.CONTENT[40:]])
+                self.assertEqual(got, [expected])
+
+    def test_a_block_that_another_call_stores_during_the_read(self):
+        outer = hashlib.sha3_256(b'a' + self.CONTENT + b'end').hexdigest()
+        block_id = hashlib.sha3_256(self.CONTENT).hexdigest()
+
+        def source():
+            yield marker(outer)
+            yield chunk(b'a')
+            yield marker(block_id)
+            yield chunk(self.CONTENT)
+            self.hold(self.CONTENT)
+            yield marker(block_id)
+            yield chunk(b'end')
+            yield marker(outer)
+        self.control = StreamControl(enabled=False)
+        self.assertEqual(self.parse(source(), True), [b'a' + self.CONTENT + b'end'])
+
+    def test_a_file_that_goes_away_after_its_check(self):
+        block_id = self.hold(self.CONTENT)
+        verify = reader_module._verify_single_file_block
+
+        def verify_and_remove(*args, **options):
+            verify(*args, **options)
+            os.remove(self.blocks + block_id)
+        with mock.patch.object(reader_module, '_verify_single_file_block', verify_and_remove):
+            with self.assertRaises(Exception):
+                list(read_block(block_id))
 
 
 class TheParserDoesNotCopy(Base):
