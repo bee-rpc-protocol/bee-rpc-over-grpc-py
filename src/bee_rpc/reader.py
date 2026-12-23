@@ -1,4 +1,3 @@
-import gc
 import json
 import os
 import shutil
@@ -55,7 +54,6 @@ def read_file_by_chunks(filename: str, signal: Signal = None, debug: Callable[[s
         debug(f"Exception on read file by chunks: {e}")
     finally:
         debug(f"Finalized read file by chunks {filename}")
-        gc.collect()
 
 # TODO should be re-implemented like utils.getsize
 def read_multiblock_directory(directory: str, delete_directory: bool = False, ignore_blocks: bool = True, debug: Callable[[str], None] = lambda s: None, _depth: int = 1) \
@@ -244,32 +242,29 @@ def read_bee_file(filename: str) -> Generator[buffer_pb2.Buffer, None, None]:
     Raises:
         ValueError: If a message cannot be fully read or deserialized.
     """
-    try:
-        with open(filename, 'rb') as f:
-            while True:
-                # Read the 4-byte length prefix
-                size_bytes = f.read(4)
-                if not size_bytes:
-                    break  # End of file
+    with open(filename, 'rb') as f:
+        while True:
+            # Read the 4-byte length prefix
+            size_bytes = f.read(4)
+            if not size_bytes:
+                break  # End of file
 
-                if len(size_bytes) != 4:
-                    raise ValueError("Invalid file format: Could not read message size.")
+            if len(size_bytes) != 4:
+                raise ValueError("Invalid file format: Could not read message size.")
 
-                # Decode the length of the message
-                message_size = int.from_bytes(size_bytes, byteorder='big')
+            # Decode the length of the message
+            message_size = int.from_bytes(size_bytes, byteorder='big')
 
-                # Read the message content based on the length
-                message_bytes = f.read(message_size)
-                if len(message_bytes) != message_size:
-                    raise ValueError("Invalid file format: Incomplete message data.")
+            # Read the message content based on the length
+            message_bytes = f.read(message_size)
+            if len(message_bytes) != message_size:
+                raise ValueError("Invalid file format: Incomplete message data.")
 
-                # Parse the message
-                buff = buffer_pb2.Buffer()
-                try:
-                    buff.ParseFromString(message_bytes)
-                except DecodeError as e:
-                    raise ValueError(f"Failed to parse message: {e}")
+            # Parse the message
+            buff = buffer_pb2.Buffer()
+            try:
+                buff.ParseFromString(message_bytes)
+            except DecodeError as e:
+                raise ValueError(f"Failed to parse message: {e}")
 
-                yield buff
-    finally:
-        gc.collect()
+            yield buff

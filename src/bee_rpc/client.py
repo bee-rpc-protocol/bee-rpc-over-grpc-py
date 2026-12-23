@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import threading
+import traceback
 import typing
 import warnings
 from random import randint
@@ -277,6 +278,7 @@ def skip_requested_blocks(
     # Whether the start marker of each open block went out, same order as `stack`.
     opened: List[bool] = []
     skipping_at: typing.Optional[int] = None  # 1-based stack depth of the skipped block
+    at_start = False  # the last buffer was the start marker of the innermost block
 
     def outermost_skipped() -> typing.Optional[int]:
         """Depth of the shallowest open block the peer has asked us to skip.
@@ -295,6 +297,7 @@ def skip_requested_blocks(
             block_id: str = get_hash_from_block(b.block)
 
             if stack and stack[-1] == block_id:
+                at_start = False
                 depth = len(stack)
                 stack.pop()
                 was_opened = opened.pop()
@@ -313,6 +316,8 @@ def skip_requested_blocks(
             stack.append(block_id)
             if skipping_at is None:
                 opened.append(True)
+                at_start = True
+                control.marker_sent(block_id)
                 yield b
                 skipping_at = outermost_skipped()
             else:
@@ -320,6 +325,10 @@ def skip_requested_blocks(
             continue
 
         if skipping_at is None:
+            if at_start and stack[-1] and len(b.chunk) >= CHUNK_SIZE:
+                # A large body: it can be worth a wait for the answer of the peer.
+                control.await_skip(stack, first_chunk=len(b.chunk))
+            at_start = False
             skipping_at = outermost_skipped()
         if skipping_at is None:
             yield b
@@ -790,7 +799,6 @@ def parse_from_buffer(
                 request_iterator_obj=_request_iterator,
                 signal_obj=_signal,
         ):
-            debug(f"Processing element in parse_message: {b}")
             if b.HasField('block'):
                 block_id: str = get_hash_from_block(block=b.block)
                 debug(f"Block detected: {block_id}")
@@ -908,73 +916,84 @@ def parse_from_buffer(
             )
 
     debug("Starting main iteration over request_iterator")
-    for buffer in request_iterator:
-        debug(f"Processing buffer: {buffer}")
-        if buffer.HasField('head'):
-            debug(f"Field 'head' detected with index {buffer.head.index}")
-            if buffer.head.index not in indices:
-                debug(f"Error: index {buffer.head.index} not found in indices {indices.keys()}")
-                raise Exception(
-                    'Parse from buffer error: buffer head index is not correct ' + str(buffer.head.index) + str(
-                        indices.keys()))
-            try:
-                debug(f"Processing index {buffer.head.index}")
-                result = iterate_message(
-                    message_field=indices[buffer.head.index],
-                    mode=partitions_message_mode[buffer.head.index],
-                    _signal=signal,
-                    _request_iterator=itertools.chain([buffer], request_iterator),
-                )
-                debug(f"Yielding result for index {buffer.head.index}")
-                yield result
-            except EmptyBufferException:
-                debug("EmptyBufferException caught")
-                if indices[1] == buffer_pb2.Empty:
-                    debug("Yielding buffer_pb2.Empty()")
-                    yield buffer_pb2.Empty()
-                else:
-                    debug("Continuing without yield")
-                    continue
+    buffer = result = None
+    try:
+        for buffer in request_iterator:
+            if buffer.HasField('head'):
+                debug(f"Field 'head' detected with index {buffer.head.index}")
+                if buffer.head.index not in indices:
+                    debug(f"Error: index {buffer.head.index} not found in indices {indices.keys()}")
+                    raise Exception(
+                        'Parse from buffer error: buffer head index is not correct ' + str(buffer.head.index) + str(
+                            indices.keys()))
+                try:
+                    debug(f"Processing index {buffer.head.index}")
+                    result = iterate_message(
+                        message_field=indices[buffer.head.index],
+                        mode=partitions_message_mode[buffer.head.index],
+                        _signal=signal,
+                        _request_iterator=itertools.chain([buffer], request_iterator),
+                    )
+                    debug(f"Yielding result for index {buffer.head.index}")
+                    yield result
+                except EmptyBufferException:
+                    debug("EmptyBufferException caught")
+                    if indices[1] == buffer_pb2.Empty:
+                        debug("Yielding buffer_pb2.Empty()")
+                        yield buffer_pb2.Empty()
+                    else:
+                        debug("Continuing without yield")
+                        continue
 
-        elif 1 in indices:  # Does not've more than one index and more than one partition too.
-            debug("Processing default index 1")
-            try:
-                result = iterate_message(
-                    message_field=indices[1],
-                    mode=partitions_message_mode[1],
-                    _signal=signal,
-                    _request_iterator=itertools.chain([buffer], request_iterator),
-                )
-                debug("Yielding result for index 1")
-                yield result
-            except EmptyBufferException:
-                debug("EmptyBufferException for index 1")
-                if indices[1] == buffer_pb2.Empty:
-                    yield buffer_pb2.Empty()
-                else:
-                    continue
+            elif 1 in indices:  # Does not've more than one index and more than one partition too.
+                debug("Processing default index 1")
+                try:
+                    result = iterate_message(
+                        message_field=indices[1],
+                        mode=partitions_message_mode[1],
+                        _signal=signal,
+                        _request_iterator=itertools.chain([buffer], request_iterator),
+                    )
+                    debug("Yielding result for index 1")
+                    yield result
+                except EmptyBufferException:
+                    debug("EmptyBufferException for index 1")
+                    if indices[1] == buffer_pb2.Empty:
+                        yield buffer_pb2.Empty()
+                    else:
+                        continue
 
-        elif 0 in indices:  # always true
-            debug("Processing default index 0")
-            try:
-                result = iterate_message(
-                    message_field=indices[0],
-                    mode=partitions_message_mode[0],
-                    _signal=signal,
-                    _request_iterator=itertools.chain([buffer], request_iterator),
-                )
-                debug("Yielding result for index 0")
-                yield result
-            except EmptyBufferException:
-                debug("EmptyBufferException for index 0")
-                if indices[0] == buffer_pb2.Empty:
-                    yield buffer_pb2.Empty()
-                else:
-                    continue
+            elif 0 in indices:  # always true
+                debug("Processing default index 0")
+                try:
+                    result = iterate_message(
+                        message_field=indices[0],
+                        mode=partitions_message_mode[0],
+                        _signal=signal,
+                        _request_iterator=itertools.chain([buffer], request_iterator),
+                    )
+                    debug("Yielding result for index 0")
+                    yield result
+                except EmptyBufferException:
+                    debug("EmptyBufferException for index 0")
+                    if indices[0] == buffer_pb2.Empty:
+                        yield buffer_pb2.Empty()
+                    else:
+                        continue
 
-        else:
-            debug(f"Error: Invalid indices: {indices}")
-            raise Exception('Parse from buffer error: index are not correct ' + str(indices))
+            else:
+                debug(f"Error: Invalid indices: {indices}")
+                raise Exception('Parse from buffer error: index are not correct ' + str(indices))
+    except Exception as e:
+        # grpc raises the call object itself. The call then refers to its traceback, the
+        # traceback to the frames below, and the frames to the call and to the content that
+        # was read so far. Without this, all of it stays until a garbage collection.
+        traceback.clear_frames(e.__traceback__)
+        raise
+    finally:
+        # The same for this frame, and for `parser_iterator`, which refers to itself and to
+        # `control`.
+        request_iterator = control = parser_iterator = buffer = result = None
     debug("Finalizing main iteration over request_iterator")
 
 def serialize_to_buffer(
@@ -1203,22 +1222,27 @@ def client_grpc(
     signal = Signal()
 
     if not block_skip:
-        yield from parse_from_buffer(
-            request_iterator=method(
-                serialize_to_buffer(
-                    message_iterator=input if input else buffer_pb2.Empty(),
-                    signal=signal,
-                    indices=indices_serializer,
-                    mem_manager=mem_manager,
-                    debug=debug
-                ),
-                timeout=timeout
+        responses = method(
+            serialize_to_buffer(
+                message_iterator=input if input else buffer_pb2.Empty(),
+                signal=signal,
+                indices=indices_serializer,
+                mem_manager=mem_manager,
+                debug=debug
             ),
-            signal=signal,
-            indices=indices_parser,
-            partitions_message_mode=partitions_message_mode_parser,
-            debug=debug
+            timeout=timeout
         )
+        try:
+            yield from parse_from_buffer(
+                request_iterator=responses,
+                signal=signal,
+                indices=indices_parser,
+                partitions_message_mode=partitions_message_mode_parser,
+                debug=debug
+            )
+        finally:
+            _close_call(responses)
+            del responses
         return
 
     control = StreamControl()
@@ -1247,9 +1271,11 @@ def client_grpc(
                 debug("Sending block skip request upstream")
                 yield outbound
 
+    responses = None
     try:
+        responses = method(request_stream(), timeout=timeout)
         yield from parse_from_buffer(
-            request_iterator=method(request_stream(), timeout=timeout),
+            request_iterator=responses,
             signal=signal,
             indices=indices_parser,
             partitions_message_mode=partitions_message_mode_parser,
@@ -1263,6 +1289,24 @@ def client_grpc(
         # to end, or its thread parks until the call is torn down.
         response_done.set()
         control.finish_sending()
+        control.release()
+        _close_call(responses)
+        del responses
+
+
+def _close_call(responses) -> None:
+    """Cancel a call that is not complete. Do nothing to a complete one.
+
+    An interceptor can give a generator in place of the call. Its call ends when that
+    generator is closed and nothing else refers to the call.
+    """
+    if hasattr(responses, 'cancel'):
+        responses.cancel()
+    elif hasattr(responses, 'close'):
+        try:
+            responses.close()
+        except ValueError:
+            pass  # The thread of `StreamControl` is in it, and drops it at the next buffer.
 
 
 def write_to_file(
