@@ -51,7 +51,9 @@ def read_file_by_chunks(filename: str, signal: Signal = None, debug: Callable[[s
                 if length is not None: length -= len(piece)
                 yield piece
     except Exception as e:
+        # Not hidden: the reader would take the content that is absent for an empty file.
         debug(f"Exception on read file by chunks: {e}")
+        raise
     finally:
         debug(f"Finalized read file by chunks {filename}")
 
@@ -193,7 +195,12 @@ def read_block(block_id: str, debug: Callable[[str], None] = lambda s: None, ign
         # Verify integrity before yielding any bytes; a bad block must abort the
         # stream, not silently produce a payload-less Block() marker.
         _verify_single_file_block(location, block_id)
-        yield from read_file_by_chunks(filename=path)
+        size = 0
+        for piece in read_file_by_chunks(filename=path):
+            size += len(piece)
+            yield piece
+        if size != location.length:
+            raise Exception('gRPCbb: the file of block ' + block_id + ' changed during the read.')
 
     elif location is not None:
         yield from _read_resolved_block(location, block_id)
