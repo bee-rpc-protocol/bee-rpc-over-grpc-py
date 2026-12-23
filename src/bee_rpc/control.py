@@ -245,7 +245,10 @@ class StreamControl:
         self._answer_time: float = 0.0
         self._waited: float = 0.0
         self._outbound: typing.Deque[buffer_pb2.Buffer] = deque()
-        self._outbound_ready = threading.Event()
+        # Notified when a request is queued and by `wake`. The queue and `_woken` are the
+        # state, and both change under the lock. Thus no signal is lost.
+        self._outbound_changed = threading.Condition(self._lock)
+        self._woken = False
         self._sending_done = threading.Event()
         self._ahead: typing.Optional[_ReadAhead] = None
 
@@ -265,7 +268,7 @@ class StreamControl:
                 return
             self._asked.add(block_id)
             self._outbound.append(skip_buffer(block_id))
-        self._outbound_ready.set()
+            self._outbound_changed.notify_all()
 
     # ------------------------------------------------------------------ #
     # Sender side                                                        #
@@ -324,31 +327,38 @@ class StreamControl:
                 return []
             out = list(self._outbound)
             self._outbound.clear()
-        self._outbound_ready.clear()
         return out
 
-    def next_outbound(self, timeout: float) -> typing.Optional[buffer_pb2.Buffer]:
-        """Block up to `timeout` seconds for one queued Buffer.
+    def next_outbound(self, timeout: typing.Optional[float]) -> typing.Optional[buffer_pb2.Buffer]:
+        """Block up to `timeout` seconds (None: no limit) for one queued Buffer, or until `wake`.
 
         Used by a sender whose own payload is already exhausted but which must
-        hold its direction of the stream open -- see `client_grpc`.
+        hold its direction of the stream open -- see `client_grpc`. Only one thread
+        at a time can wait here.
+
+        After each return, with or without a Buffer, examine your own condition again.
+        One return can stand for a request and for a `wake`, and the next call does not
+        return for that `wake`. A disabled control has no requests, so it waits for a
+        `wake` or for the timeout.
         """
-        if not self.enabled:
-            return None
-        if self._outbound_ready.wait(timeout):
-            with self._lock:
-                if self._outbound:
-                    buffer = self._outbound.popleft()
-                    if not self._outbound:
-                        self._outbound_ready.clear()
-                    return buffer
-            self._outbound_ready.clear()
-        return None
+        with self._outbound_changed:
+            self._outbound_changed.wait_for(lambda: self._outbound or self._woken, timeout)
+            self._woken = False
+            return self._outbound.popleft() if self._outbound else None
+
+    def wake(self) -> None:
+        """End the wait of the caller of `next_outbound`, or its next wait if it does not wait now.
+
+        Make the condition of that caller true first, then call this. It can come from any thread.
+        """
+        with self._outbound_changed:
+            self._woken = True
+            self._outbound_changed.notify_all()
 
     def finish_sending(self) -> None:
         """No more of our own output is coming; a holding generator may end."""
         self._sending_done.set()
-        self._outbound_ready.set()  # wake a waiter immediately
+        self.wake()
 
     def sending_finished(self) -> bool:
         return self._sending_done.is_set()
