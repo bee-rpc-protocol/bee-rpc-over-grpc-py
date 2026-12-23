@@ -636,6 +636,21 @@ def combine_partitions(
     return obj
 
 
+def _add_piece(content: Union[bytes, bytearray], piece: bytes) -> Union[bytes, bytearray]:
+    """`content` with `piece` at the end. Use only the result from then on.
+
+    A new piece does not copy all the content before it, and one piece alone is not copied.
+    """
+    if not content:
+        return piece
+    if not piece:  # A marker has no content.
+        return content
+    if type(content) is bytes:
+        content = bytearray(content)
+    content += piece
+    return content
+
+
 def parse_from_buffer(
         request_iterator,
         signal: Signal = None,
@@ -793,7 +808,7 @@ def parse_from_buffer(
 
     def parse_message(message_field, _request_iterator, _signal: Signal):
         debug(f"Starting parse_message for message_field: {message_field}")
-        all_buffer: bytes = b''
+        all_buffer: Union[bytes, bytearray] = b''
         in_block: typing.Optional[str] = None
         for b in parser_iterator(
                 request_iterator_obj=_request_iterator,
@@ -809,18 +824,22 @@ def parse_from_buffer(
                     debug(f"Entering existing block {block_id}")
                     in_block = block_id
                     debug("Reading existing blocks")
-                    all_buffer += b''.join([c for c in read_block(block_id=block_id) if type(c) is bytes])
+                    for piece in read_block(block_id=block_id):
+                        if type(piece) is bytes:
+                            all_buffer = _add_piece(all_buffer, piece)
                     continue
 
             if not in_block:
                 debug(f"Adding chunk of size {len(b.chunk)}")
-                all_buffer += b.chunk
+                all_buffer = _add_piece(all_buffer, b.chunk)
                 debug(f"Total buffer size: {len(all_buffer)}")
 
         debug(f"Finished accumulating buffer. Total size: {len(all_buffer)}")
         if len(all_buffer) == 0:
             debug("Empty buffer, raising EmptyBufferException")
             raise EmptyBufferException()
+        # protobuf 4 does not parse a bytearray, and copies a memoryview. No copy for bytes.
+        all_buffer = bytes(all_buffer)
         if message_field is str:
             debug("Converting buffer to string")
             return all_buffer.decode('utf-8')
