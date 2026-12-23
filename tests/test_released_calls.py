@@ -186,6 +186,29 @@ class Server(Base):
                                     'the call is still open on the server')
                     self.assert_released(self.calls[-1], 'the call is still in memory')
 
+    def test_a_dropped_generator_ends_a_call_that_an_interceptor_wraps(self):
+        # The interceptor gives a generator, which has no `cancel`.
+        ended = threading.Event()
+
+        def handler(request_iterator, context):
+            context.add_callback(ended.set)
+            yield from serialize_to_buffer(iter([buffer_pb2.Buffer(chunk=b'answer')]),
+                                           indices={1: buffer_pb2.Buffer})
+            ended.wait(2 * LIMIT_SECONDS)
+
+        method = self.serve(handler)
+
+        def wrapped(requests, timeout=None):
+            yield from method(requests, timeout=timeout)
+
+        for block_skip in (False, True):
+            with self.subTest(block_skip=block_skip):
+                ended.clear()
+                responses = self.call(wrapped, block_skip)
+                self.assertEqual(next(responses).chunk, b'answer')
+                responses.close()
+                self.assertTrue(ended.wait(LIMIT_SECONDS), 'the call is still open on the server')
+
     def test_a_complete_call_is_not_cancelled(self):
         def handler(request_iterator, context):
             yield from serialize_to_buffer(iter([buffer_pb2.Buffer(chunk=b'answer')]),

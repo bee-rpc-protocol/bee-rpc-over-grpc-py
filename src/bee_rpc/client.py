@@ -326,8 +326,8 @@ def skip_requested_blocks(
 
         if skipping_at is None:
             if at_start and stack[-1] and len(b.chunk) >= CHUNK_SIZE:
-                # A large body: worth the time that the answer of the peer takes.
-                control.await_skip(stack)
+                # A large body: it can be worth a wait for the answer of the peer.
+                control.await_skip(stack, first_chunk=len(b.chunk))
             at_start = False
             skipping_at = outermost_skipped()
         if skipping_at is None:
