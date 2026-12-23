@@ -10,6 +10,7 @@ The tests do not measure time. They use a time limit only to fail.
 Run:  python -m pytest tests/test_held_blocks.py
 """
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -305,6 +306,43 @@ class ABlockThatIsDeletedAfterTheRequest(Base):
             yield marker(outer)
         self.control = StreamControl(enabled=False)
         self.assertEqual(self.parse(source(), True), [b'a' + self.CONTENT + b'end'])
+
+    def test_the_outermost_block(self):
+        block_id = self.hold(self.CONTENT)
+        blocks = self.blocks
+
+        class Control(StreamControl):
+            def request_skip(self, wanted):
+                super().request_skip(wanted)
+                os.remove(blocks + wanted)
+
+        for body, complete in ((self.CONTENT, True), (self.CONTENT[:40], False)):
+            with self.subTest(complete=complete):
+                self.hold(self.CONTENT)
+                self.control = Control()
+                source = iter([marker(block_id), chunk(body), marker(block_id)])
+                if complete:
+                    self.assertEqual(self.parse(source, True), [self.CONTENT])
+                else:
+                    with self.assertRaises(BlockIdMismatch):
+                        self.parse(source, True)
+
+    def test_a_directory_that_goes_away_during_its_read(self):
+        inner = self.hold(self.CONTENT)
+        directory = self.blocks + hashlib.sha3_256(b'one' + self.CONTENT + b'two').hexdigest()
+        os.makedirs(directory)
+        for name, content in (('1', b'one'), ('2', b'two')):
+            with open(os.path.join(directory, name), 'wb') as f:
+                f.write(content)
+        with open(os.path.join(directory, '_.json'), 'w') as f:
+            json.dump([1, [inner, []], 2], f)
+        block_id = os.path.basename(directory)
+        self.assertEqual(b''.join(read_block(block_id)), b'one' + self.CONTENT + b'two')
+        pieces = read_block(block_id)
+        self.assertEqual(next(pieces), b'one')
+        shutil.rmtree(directory)
+        with self.assertRaises(FileNotFoundError):
+            list(pieces)
 
     def test_a_file_that_goes_away_after_its_check(self):
         block_id = self.hold(self.CONTENT)
