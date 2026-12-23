@@ -58,6 +58,7 @@ message Buffer  {
 Block skipping is opt-in per call, and both ends must opt in for it to save anything:
 
 - A **receiver** passes a `StreamControl` to `parse_from_buffer`; it queues a skip request whenever a block that exists locally begins to arrive.
+  The parser reads each block that it holds from its own disk. While it reads a large one, a thread reads the stream, so the request for the next block does not wait for the parser.
 - A **sender** passes the same object to `serialize_to_buffer`; it drops the body of any block the peer has asked it to skip, and emits the block's end marker immediately.
 - Over gRPC, a client opts in with `client_grpc(..., block_skip=True)`; a server handler calls `control.watch()` once it has finished parsing its request, so that requests arriving during the response are still seen.
 

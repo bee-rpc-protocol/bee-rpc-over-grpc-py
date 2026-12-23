@@ -23,13 +23,13 @@ accepts `None`, which is the pre-existing behaviour exactly: no reverse-directio
 markers are produced and none are honoured.
 """
 
+import os
 import threading
 import time
 import typing
 from collections import deque
 
 from bee_rpc import buffer_pb2
-from bee_rpc.reader import block_exists
 from bee_rpc.utils import CHUNK_SIZE, Enviroment, locate_block
 
 # How much of the peer's stream waits for the parser at most. The parser takes all of it in
@@ -37,6 +37,8 @@ from bee_rpc.utils import CHUNK_SIZE, Enviroment, locate_block
 # waits for the parser.
 READ_AHEAD_BYTES = 4 * CHUNK_SIZE
 # A chunk of this size keeps the parser busy (hash, write), so a thread reads ahead of it.
+# The same is true for the start marker of a block that we hold: the parser reads the block
+# from the disk. Such a marker counts as a chunk of the length of the block.
 # The exchange between two threads is slow for a small buffer. Thus the thread reads only one
 # smaller buffer for each `BYTES_FOR_A_SMALL_BUFFER` of the large chunks that it read, and
 # then the parser reads the stream itself again. The cost stays a small part of the work.
@@ -90,6 +92,23 @@ def _is_inert(buffer: buffer_pb2.Buffer) -> bool:
         or (buffer.HasField('signal') and buffer.signal)
         or (buffer.HasField('chunk') and len(buffer.chunk) > 0)
     )
+
+
+def _held_block(block_id: typing.Optional[str]) -> typing.Tuple[bool, int]:
+    """Whether we hold the block, and its length.
+
+    The length is 0 for a block that we do not hold, and for a multiblock directory: to get
+    that length, all the blocks in it must be examined, which is too slow for each marker.
+    """
+    if block_id is None:
+        return False, 0
+    try:
+        location = locate_block(block_id)
+        if location is not None:
+            return True, location.length
+        return os.path.isdir(Enviroment.block_dir + block_id), 0
+    except Exception:
+        return False, 0  # The parser makes the same check and reports the error.
 
 
 class _ReadAhead:
@@ -156,14 +175,15 @@ class _ReadAhead:
         self._open_blocks.append(block_id)
         return block_id
 
-    def put(self, buffer: buffer_pb2.Buffer) -> None:
+    def put(self, buffer: buffer_pb2.Buffer, work: int) -> None:
+        """`work`: the number of bytes that the parser must process for `buffer`."""
         with self._changed:
             if self.parsing:
                 self._buffers.append(buffer)
-                size = len(buffer.chunk)
-                self._size += size + _BUFFER_COST
-                self._small_left += (size // BYTES_FOR_A_SMALL_BUFFER
-                                     if size >= LARGE_CHUNK_BYTES else -1)
+                # Only what is in memory, thus not the length of a block that we hold.
+                self._size += len(buffer.chunk) + _BUFFER_COST
+                self._small_left += (work // BYTES_FOR_A_SMALL_BUFFER
+                                     if work >= LARGE_CHUNK_BYTES else -1)
                 self._changed.notify_all()
 
     def end(self, error: typing.Optional[BaseException]) -> None:
@@ -209,12 +229,12 @@ class _ReadAhead:
         finally:
             del error
 
-    def was_read(self, buffer: buffer_pb2.Buffer) -> bool:
-        """The parser read `buffer` itself. True if a thread must read from now on."""
-        size = len(buffer.chunk)
+    def was_read(self, work: int) -> bool:
+        """The parser read a buffer itself, and must process `work` bytes for it. True if a
+        thread must read from now on."""
         with self._changed:
-            self._running = self._watching or size >= LARGE_CHUNK_BYTES
-            self._small_left = size // BYTES_FOR_A_SMALL_BUFFER
+            self._running = self._watching or work >= LARGE_CHUNK_BYTES
+            self._small_left = work // BYTES_FOR_A_SMALL_BUFFER
             return self._running
 
     def stop(self) -> None:
@@ -392,10 +412,12 @@ class StreamControl:
         allows it) is forwarded with the `skip` field cleared, so that no part of
         the parser ever has to know this field exists.
 
-        After a large chunk, a thread reads the stream before the parser needs it, up to
-        `READ_AHEAD_BYTES`. The parser checks and writes such a chunk, and that takes longer
-        than the sender needs to send it. Without the thread, the start marker of a block
-        that we hold waits behind that work, and the sender pushes the block in the meantime.
+        After a large chunk, or the start marker of a large block that we hold, a thread
+        reads the stream before the parser needs it, up to `READ_AHEAD_BYTES`. The parser
+        checks and writes such a chunk, or reads and checks such a block, and that takes
+        longer than the sender needs to send the next buffers. Without the thread, the start
+        marker of the next block that we hold waits behind that work, and the sender pushes
+        that block in the meantime.
 
         The thread can thus take Buffers that the parser does not use. Do not read `iterator`
         in another place after this.
@@ -417,9 +439,11 @@ class StreamControl:
                         del error  # Its traceback can refer to this frame.
                         continue
                     wanted = self._pick_off(buffer)
+                    work = len(buffer.chunk)
                     if buffer.HasField('block'):
-                        ahead.opens(buffer.block)
-                    if ahead.was_read(buffer):
+                        # Before the thread starts, so that the requests keep their order.
+                        work += self._ask_early(ahead.opens(buffer.block))
+                    if ahead.was_read(work):
                         self._start_thread(ahead)
                     if wanted:
                         yield buffer
@@ -441,9 +465,10 @@ class StreamControl:
                 del error  # Its traceback can refer to this frame.
                 return
             if self._pick_off(buffer):
+                work = len(buffer.chunk)
                 if ahead.parsing and buffer.HasField('block'):
-                    self._ask_early(ahead.opens(buffer.block))
-                ahead.put(buffer)
+                    work += self._ask_early(ahead.opens(buffer.block))
+                ahead.put(buffer, work)
             del buffer
 
     def _pick_off(self, buffer: buffer_pb2.Buffer) -> bool:
@@ -454,18 +479,18 @@ class StreamControl:
             buffer.ClearField('skip')
         return True
 
-    def _ask_early(self, block_id: typing.Optional[str]) -> None:
+    def _ask_early(self, block_id: typing.Optional[str]) -> int:
         """Ask for the skip of a block that we hold as soon as its start marker arrives.
 
         The parser asks too, when it gets to the marker: a block can arrive earlier in
         the same stream and be stored in the meantime.
+
+        The result is the length of the block, as `_held_block` gives it.
         """
-        try:
-            held = block_id is not None and block_exists(block_id)
-        except Exception:
-            return  # The parser makes the same check and reports the error.
+        held, length = _held_block(block_id)
         if held:
             self.request_skip(block_id)
+        return length
 
     def watch(self, iterator: typing.Optional[typing.Iterator] = None) -> None:
         """Keep reading the peer's stream in the background, for skip requests only.
