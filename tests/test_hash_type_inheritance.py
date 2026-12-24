@@ -15,7 +15,7 @@ each index resolved on its own. The top of a stored tree has no ancestor, so it
 must carry its types; `Enviroment.hash_type` says what this node *packs* with,
 which is not an answer to what somebody else's artefact was hashed with.
 
-The library used to have this split without saying so: `regenerate_buffer` wrote
+The library used to have this split without saying so: `generate_wbp_file` wrote
 untyped pointers, everything else wrote typed ones, `BLOCK_LENGTH = 36` was the
 length of the former, and `is_block` recognised only the latter -- so the object
 a receiver stored and the object its builder produced were two different files,

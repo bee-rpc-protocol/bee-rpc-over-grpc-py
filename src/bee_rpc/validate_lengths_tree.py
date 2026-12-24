@@ -30,7 +30,7 @@ def validate_lengths_tree(
         debug: where the running commentary goes, instead of stdout.
         starts: `expanded_starts(file_list)`, if the caller already has it.
     """
-    debug(f"Blocks: {blocks}")
+    debug(f"Blocks: {len(blocks)}")
     if starts is None:
         starts = expanded_starts(file_list)
 

@@ -223,6 +223,18 @@ def message_to_bytes(message) -> bytes:
                 type(message)))
 
 
+def _type_and_size(value) -> str:
+    """What a trace says of a value: never its content, which can be large or private.
+
+    A message has no size here: `ByteSize` can cost as much memory as the message.
+    """
+    if isinstance(value, (bytes, bytearray, str)):
+        return '%s of length %d' % (type(value).__name__, len(value))
+    if type(value) is Dir:
+        return 'Dir %s of %s' % (value.dir, getattr(value.type, '__name__', value.type))
+    return type(value).__name__
+
+
 def remove_file(file: str):
     os.remove(file)  # TODO could be async.
 
@@ -898,11 +910,12 @@ def parse_from_buffer(
             try:
                 return message_field(all_buffer)
             except Exception as e:
-                debug(f"Error converting buffer: {str(e)}")
+                # The text of `e` can have the content, so it is not in the trace or the error.
+                error = '%s on %d bytes' % (type(e).__name__, len(all_buffer))
+                debug(f"Error converting buffer: {error}")
                 raise Exception(
                     'gRPCbb error -> Parse message error: some primitive type message not supported for contain '
-                    'partition ' + str(
-                        message_field) + str(e))
+                    'partition ' + str(message_field) + ' ' + error) from None
 
     def save_to_dir(_request_iterator, _signal) -> str:
         debug("Starting save_to_dir")
@@ -1110,7 +1123,7 @@ def serialize_to_buffer(
 
         if len(indices) == 1:  # Only 've {0: bytes}
             first_message = next(message_iterator)  # Extract the first message to send.
-            debug(f"First message: {first_message}")
+            debug(f"First message: {_type_and_size(first_message)}")
             if type(first_message) is Dir and first_message.type != bytes:  # If the message is Dir and it's not bytes
                 indices.update({1: first_message.type})
                 debug(f"first_message is a Dir, indices updated: {indices}")
@@ -1159,8 +1172,8 @@ def serialize_to_buffer(
             _head: buffer_pb2.Buffer.Head = None,
             _mem_manager=Enviroment.mem_manager,
     ) -> Generator[buffer_pb2.Buffer, None, None]:
-        debug(f"Sending message: {_message}")
         message_bytes = message_to_bytes(message=_message)
+        debug(f"Sending message: {type(_message).__name__} of {len(message_bytes)} bytes")
         if len(message_bytes) < CHUNK_SIZE and (
                 not isinstance(_message, Message) or
                 isinstance(_message, Message) and not contain_blocks(message=_message)
@@ -1211,7 +1224,7 @@ def serialize_to_buffer(
 
     def payload() -> Generator[buffer_pb2.Buffer, None, None]:
         for message in message_iterator:
-            debug(f"Processing message: {message}") # Log each message being processed
+            debug(f"Processing message: {_type_and_size(message)}")
             if type(message) is Dir:
                 debug(f"Message is a Dir, sending file: {message.dir}")
                 yield from send_file(
@@ -1222,7 +1235,7 @@ def serialize_to_buffer(
                     _signal=signal
                 )
             else:
-                debug(f"Message is not a Dir, sending message: {message}")
+                debug(f"Message is not a Dir, sending message: {_type_and_size(message)}")
                 yield from send_message(
                     _signal=signal,
                     _message=message,

@@ -3,7 +3,7 @@
 
 `generate_wbp_file` looks up one position in the expanded stream per block pointer
 (`validate_lengths_tree`, `compute_wbp_lengths`) and rewrites one varint per pointer
-and per enclosing message (`regenerate_buffer`). Each of those lookups used to walk
+and per enclosing message (`generate_wbp_file`). Each of those lookups used to walk
 the entries from the first one, measuring every entry before the position again --
 a stat() per part, and for a multiblock directory a walk of its metadata. An object
 with N entries cost O(N^2) stat() calls: receiving a 138 MB service with a few

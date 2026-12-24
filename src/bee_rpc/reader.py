@@ -8,7 +8,7 @@ from typing import Callable, Generator, List, Optional, Union, Tuple
 from google.protobuf.message import DecodeError
 from bee_rpc import buffer_pb2
 from bee_rpc.utils import Signal, CHUNK_SIZE, METADATA_FILE_NAME, Enviroment, block_pointer, \
-    BlockLocation, locate_block
+    BlockLocation, locate_block, MAX_FRAME_SIZE
 
 
 def block_exists(block_id: str, is_dir: bool = False, debug: Callable[[str], None] = lambda s: None) -> bool|Tuple[bool, bool]:
@@ -247,7 +247,8 @@ def read_bee_file(filename: str) -> Generator[buffer_pb2.Buffer, None, None]:
         buffer_pb2.Buffer: Parsed protobuf message.
 
     Raises:
-        ValueError: If a message cannot be fully read or deserialized.
+        ValueError: If a message cannot be fully read or deserialized, or states more than
+            MAX_FRAME_SIZE bytes.
     """
     with open(filename, 'rb') as f:
         while True:
@@ -261,6 +262,11 @@ def read_bee_file(filename: str) -> Generator[buffer_pb2.Buffer, None, None]:
 
             # Decode the length of the message
             message_size = int.from_bytes(size_bytes, byteorder='big')
+
+            if message_size > MAX_FRAME_SIZE:
+                raise ValueError(
+                    f"Invalid file format: a message of {message_size} bytes is larger than "
+                    f"the limit of {MAX_FRAME_SIZE} bytes.")
 
             # Read the message content based on the length
             message_bytes = f.read(message_size)

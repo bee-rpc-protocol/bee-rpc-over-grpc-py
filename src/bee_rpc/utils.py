@@ -14,6 +14,9 @@ from bee_rpc import buffer_pb2
 # GrpcBigBuffer.
 CHUNK_SIZE = 1024 * 1024  # 1MB
 MAX_DIR = 999999999
+# The largest frame that `read_bee_file` reads: one `Buffer`. The library writes a chunk of
+# at most CHUNK_SIZE in each one. 4 MiB is also the default limit of gRPC for one message.
+MAX_FRAME_SIZE = 4 * CHUNK_SIZE
 WITHOUT_BLOCK_POINTERS_FILE_NAME = 'wbp.bin'
 METADATA_FILE_NAME = '_.json'
 # The most content that a message in memory can have, the content of the blocks included.

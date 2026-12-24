@@ -89,6 +89,8 @@ A block can contain blocks. A block of this type is stored as a multiblock direc
 
 `parse_from_buffer` holds a message in memory only when the caller asks for a parsed message. That content, with the content of the blocks that the receiver already has, cannot be more than `max_inline_size` (default: `MAX_INLINE_SIZE`, 256 MiB). A larger message raises `MessageTooLarge`. Set the limit with `modify_env(max_inline_size=...)`, or for one call with the `max_inline_size` argument of `parse_from_buffer` and `client_grpc`. The peak of memory of one message is approximately two times its content. Receive a larger message as a directory (`partitions_message_mode=False`), which has no limit.
 
+`read_bee_file` does not read a frame of more than `MAX_FRAME_SIZE` (4 MiB). The traces of `debug` give the type and the size of a message, not its content.
+
 ### Blocks in the files of the application
 
 By default, the library finds a block only as the file `block_dir + block_id`. An application can already hold the bytes of a block in a file of its own, for example after a header. `resolve_block` (in `modify_env`) tells the library where they are, so a second copy is not necessary:
