@@ -2,7 +2,9 @@
 """A block that holds the last fields of a message can be received to a directory.
 
 Such a block has no positions: no length in the message covers only it. nodo sends a
-`PoWRequired` in this form, with its bibliography in the block.
+`PoWRequired` in this form, with its bibliography in the block. Its content goes into
+`wbp.bin`, and only empty parts can come after it: `wbp.bin` must parse as the expansion does,
+because the ids are checked over the expansion.
 
 Run:  python -m pytest tests/test_tail_block.py
 """
@@ -65,9 +67,38 @@ class TailBlock(unittest.TestCase):
                 with open(os.path.join(result.dir, METADATA_FILE_NAME)) as f:
                     self.assertEqual(json.load(f), [1, [self.block_id, []], 2])
                 with open(os.path.join(result.dir, WITHOUT_BLOCK_POINTERS_FILE_NAME), 'rb') as f:
-                    self.assertEqual(f.read(), first)
+                    self.assertEqual(f.read(), first + TAIL.SerializeToString())
                 self.assertEqual(b''.join(read_multiblock_directory(result.dir)),
                                  first + TAIL.SerializeToString())
+
+    def _hostile(self, block: bytes, *parts: bytes):
+        """Receive `parts[0]`, then `block` with no positions, then the other parts."""
+        path = os.path.join(self.root, 'hostile')
+        with open(path, 'wb') as f:
+            f.write(block)
+        block_hash, pointer = block_builder.create_block(file_path=path, copy=True)
+        marker = buffer_pb2.Buffer(block=pointer)
+        buffers = [buffer_pb2.Buffer(head=buffer_pb2.Buffer.Head(index=1), chunk=parts[0]),
+                   marker, marker]
+        buffers += [buffer_pb2.Buffer(chunk=part) for part in parts[1:]]
+        buffers.append(buffer_pb2.Buffer(separator=True))
+        result, = parse_from_buffer(iter(buffers), indices={1: buffer_pb2.Buffer},
+                                    partitions_message_mode=False)
+        return result
+
+    def test_content_after_the_block_is_rejected(self):
+        # The length in the first part covers the block, and more fields come after it.
+        with self.assertRaisesRegex(Exception, 'Invalid block'):
+            self._hostile(b'hello', b'\x0a\x05', b'\x3a\x03abc')
+
+    def test_wbp_parses_as_the_expansion(self):
+        # The field 1 twice: the second one, in the block, replaces the first one.
+        result = self._hostile(b'\x0a\x06hidden', b'\x0a\x04safe', b'')
+        expansion = b''.join(read_multiblock_directory(result.dir))
+        with open(os.path.join(result.dir, WITHOUT_BLOCK_POINTERS_FILE_NAME), 'rb') as f:
+            wbp = f.read()
+        self.assertEqual(wbp, expansion)
+        self.assertEqual(buffer_pb2.Buffer.FromString(wbp).chunk, b'hidden')
 
 
 if __name__ == '__main__':

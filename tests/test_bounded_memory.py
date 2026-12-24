@@ -41,7 +41,15 @@ class BoundedMemory(unittest.TestCase):
             self.assertLess(result['growth'], 48 * MIB)  # The limit is 16 MiB.
         self.assertLess(large['growth'] - small['growth'], 8 * MIB)
 
-    def test_a_message_in_memory_costs_about_two_times_its_size(self):
+    def test_a_last_block_goes_into_wbp_with_a_fixed_peak(self):
+        small = self._run('last_block_to_a_directory', 64)
+        large = self._run('last_block_to_a_directory', 128)
+        for size, result in ((64, small), (128, large)):
+            self.assertGreater(result['wbp'], size * MIB)
+            self.assertLess(result['growth'], 32 * MIB)
+        self.assertLess(large['growth'] - small['growth'], 8 * MIB)
+
+    def test_a_large_field_in_memory_costs_about_two_times_its_size(self):
         result = self._run('under_the_limit', 64)
         self.assertTrue(result['read'])
         self.assertLess(result['growth'], 2 * 64 * MIB + 24 * MIB)

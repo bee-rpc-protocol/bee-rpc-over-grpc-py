@@ -90,6 +90,23 @@ def to_a_directory(size: int, root: str) -> dict:
     return {'wbp': os.path.getsize(os.path.join(result.dir, WITHOUT_BLOCK_POINTERS_FILE_NAME))}
 
 
+def last_block_to_a_directory(size: int, root: str) -> dict:
+    """A block of `size` MiB with no positions, which goes into `wbp.bin`."""
+    path = os.path.join(root, 'content')
+    with open(path, 'wb') as f:
+        f.write(b'\x3a' + encode_bytes(size * MIB))
+        for i in range(size):
+            f.write(b'x' * MIB)
+    block_hash, _ = block_builder.create_block(file_path=path, copy=True)
+    marker = buffer_pb2.Buffer(block=block_pointer(block_hash.hex()))
+    buffers = [buffer_pb2.Buffer(head=buffer_pb2.Buffer.Head(index=1), chunk=b''),
+               marker, marker, buffer_pb2.Buffer(separator=True)]
+
+    result = next(parse_from_buffer(iter(buffers), indices={1: buffer_pb2.Buffer},
+                                    partitions_message_mode=False))
+    return {'wbp': os.path.getsize(os.path.join(result.dir, WITHOUT_BLOCK_POINTERS_FILE_NAME))}
+
+
 if __name__ == '__main__':
     case, size, root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     blocks = os.path.join(root, 'blocks') + os.sep

@@ -2,6 +2,7 @@ import json
 import os.path
 from typing import BinaryIO, Callable, Optional, Sequence, Union, List, Tuple, Dict
 
+from bee_rpc.reader import read_block
 from bee_rpc.validate_lengths_tree import validate_lengths_tree
 from bee_rpc.utils import METADATA_FILE_NAME, WITHOUT_BLOCK_POINTERS_FILE_NAME, Enviroment, \
     create_lengths_tree, encode_bytes, get_varint_at_position, get_pruned_block_length, \
@@ -99,12 +100,13 @@ def generate_wbp_file(
     resolved types for a nested one, and its pointers are written in the compressed
     form that inherits them.
 
-    A block with no positions in `_.json` is not the content of one field: its bytes are
-    whole fields at that place of the object (a sender can put the last fields of a message
-    in a block). The file with block pointers does not have them, and no pointer in their
-    place. `_.json` names the block.
+    A block with no positions in `_.json` is not the content of one field: its bytes are the
+    last fields of the object (a sender can put the last fields of a message in a block).
+    Only empty parts can come after it. No pointer can replace it, so the file with block
+    pointers has its content, and thus parses as the expansion does.
 
-    The parts are copied by chunks: the memory that this uses does not grow with their size.
+    The parts and that block are copied by chunks: the memory that this uses does not grow
+    with their size.
     """
     with open(dirname + '/' + METADATA_FILE_NAME, 'r') as f:
         _json: List[Union[
@@ -122,7 +124,8 @@ def generate_wbp_file(
     # that replace a block.
     output: List[Union[str, bytes]] = []
     file_list: List[Union[str, BlockLocation]] = []
-    for e in _json:
+    last_block: Optional[str] = None  # A block with no positions.
+    for i, e in enumerate(_json):
         if type(e) == int:
             file_list.append(dirname + '/' + str(e))
             output.append(dirname + '/' + str(e))
@@ -152,6 +155,11 @@ def generate_wbp_file(
             # `file_list` says where the bytes are. `output` has the pointer.
             file_list.append(locate_block(block_name) or Enviroment.block_dir + block_name)
             if not block_lengths:
+                # Content after it would be outside the lengths of the parts before it.
+                if not all(type(x) is int and not os.path.getsize(os.path.join(dirname, str(x)))
+                           for x in _json[i + 1:]):
+                    raise Exception('bee-rpc: Invalid block on _.json file.')
+                last_block = block_name
                 output.append(b'')
                 continue
             output.append(block_pointer(block_id=block_name, omit_types=omit_types).SerializeToString())
@@ -199,3 +207,6 @@ def generate_wbp_file(
                 f.write(entry)
             else:
                 _write_part(path=entry, edits=edits.get(index, []), target=f)
+        if last_block is not None:  # All that comes after it is empty.
+            for piece in read_block(block_id=last_block, ignore_blocks=True):
+                f.write(piece)
