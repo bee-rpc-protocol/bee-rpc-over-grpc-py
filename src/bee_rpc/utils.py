@@ -16,6 +16,9 @@ CHUNK_SIZE = 1024 * 1024  # 1MB
 MAX_DIR = 999999999
 WITHOUT_BLOCK_POINTERS_FILE_NAME = 'wbp.bin'
 METADATA_FILE_NAME = '_.json'
+# The most content that a message in memory can have, the content of the blocks included.
+# A directory (a `Dir`) has no limit. `modify_env(max_inline_size=...)` changes it.
+MAX_INLINE_SIZE = 256 * 1024 * 1024  # 256 MiB
 
 HashTypes = typing.Tuple[bytes, ...]
 
@@ -49,6 +52,10 @@ class EmptyBufferException(Exception):
 
 class BlockIdMismatch(Exception):
     """A block's content does not hash to the id it arrived under."""
+
+
+class MessageTooLarge(Exception):
+    """A message to parse in memory has more content than the limit."""
 
 
 class HashTypeError(Exception):
@@ -194,6 +201,7 @@ class Enviroment(type):
     # How many levels of blocks this node frames when it sends: 1 sends the
     # content of each block flat. A receiver reads any depth (client.MAX_BLOCK_NESTING).
     block_depth = 1
+    max_inline_size = MAX_INLINE_SIZE
     skip_wbp_generation = False
     mem_manager = lambda len: MemManager(len=len)
     # What this node hashes with, and the identifier that follows from it. SHA3_256
@@ -220,12 +228,14 @@ def modify_env(
         block_depth:         typing.Optional[int]           = None,
         block_dir:           typing.Optional[str]           = None,
         skip_wbp_generation: bool                           = False,
-        resolve_block:       typing.Optional[typing.Callable[[str], typing.Optional[BlockLocation]]] = None
+        resolve_block:       typing.Optional[typing.Callable[[str], typing.Optional[BlockLocation]]] = None,
+        max_inline_size:     typing.Optional[int]           = None
 ):
     """Configure the environment. `hash_factory` selects the algorithm blocks are
     addressed by; `hash_type` selects one already registered, by its identifier.
     `resolve_block` gives the place of a block that is not in `block_dir`; a call
-    without it keeps the function that is set."""
+    without it keeps the function that is set. `max_inline_size` is the most bytes that
+    `parse_from_buffer` holds for one message in memory."""
     if cache_dir: Enviroment.cache_dir = cache_dir + 'grpcbigbuffer/'
     if mem_manager: Enviroment.mem_manager = mem_manager
 
@@ -245,6 +255,7 @@ def modify_env(
     if block_dir: Enviroment.block_dir = block_dir
     Enviroment.skip_wbp_generation = skip_wbp_generation
     if resolve_block is not None: Enviroment.resolve_block = resolve_block
+    if max_inline_size is not None: Enviroment.max_inline_size = max_inline_size
 
 
 def locate_block(block_id: str) -> typing.Optional[BlockLocation]:
