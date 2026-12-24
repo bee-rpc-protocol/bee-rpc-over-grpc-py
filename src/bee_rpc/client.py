@@ -1,4 +1,5 @@
 import inspect
+import io
 import itertools
 import json
 import os
@@ -17,7 +18,8 @@ from bee_rpc.block_driver import generate_wbp_file, WITHOUT_BLOCK_POINTERS_FILE_
 from bee_rpc.control import StreamControl
 from bee_rpc.reader import read_block, read_multiblock_directory, read_from_registry, block_exists, read_bee_file
 from bee_rpc.utils import Enviroment, MAX_DIR, Signal, EmptyBufferException, Dir, CHUNK_SIZE, \
-    block_id_from_pointer, is_repeated_message_field, resolve_hash_types, HashTypeError, BlockIdMismatch
+    block_id_from_pointer, is_repeated_message_field, resolve_hash_types, HashTypeError, BlockIdMismatch, \
+    MessageTooLarge
 
 
 ## Block driver ##
@@ -219,6 +221,18 @@ def message_to_bytes(message) -> bytes:
             raise (
                     'gRPCbb error -> Serialize message error: some primitive type message not suported for contain partition ' + str(
                 type(message)))
+
+
+def _type_and_size(value) -> str:
+    """What a trace says of a value: never its content, which can be large or private.
+
+    A message has no size here: `ByteSize` can cost as much memory as the message.
+    """
+    if isinstance(value, (bytes, bytearray, str)):
+        return '%s of length %d' % (type(value).__name__, len(value))
+    if type(value) is Dir:
+        return 'Dir %s of %s' % (value.dir, getattr(value.type, '__name__', value.type))
+    return type(value).__name__
 
 
 def remove_file(file: str):
@@ -636,21 +650,6 @@ def combine_partitions(
     return obj
 
 
-def _add_piece(content: Union[bytes, bytearray], piece: bytes) -> Union[bytes, bytearray]:
-    """`content` with `piece` at the end. Use only the result from then on.
-
-    A new piece does not copy all the content before it, and one piece alone is not copied.
-    """
-    if not content:
-        return piece
-    if not piece:  # A marker has no content.
-        return content
-    if type(content) is bytes:
-        content = bytearray(content)
-    content += piece
-    return content
-
-
 def parse_from_buffer(
         request_iterator,
         signal: Signal = None,
@@ -659,8 +658,13 @@ def parse_from_buffer(
         mem_manager=None,
         debug: Callable[[str], None] = lambda s: None,
         control: typing.Optional[StreamControl] = None,
+        max_inline_size: typing.Optional[int] = None,
 ):
-    """`control`, when given, turns block deduplication into a bandwidth saving
+    """`max_inline_size` is the most bytes of one message that is parsed in memory, the
+    content of its blocks included. None: `Enviroment.max_inline_size`. A larger message
+    raises `MessageTooLarge`. A message that is saved to a directory has no limit.
+
+    `control`, when given, turns block deduplication into a bandwidth saving
     rather than only a disk one: every time a block that already exists locally
     starts arriving, a skip request is queued for the opposite direction of the
     call. The same object must be handed to the `serialize_to_buffer` that
@@ -808,7 +812,30 @@ def parse_from_buffer(
 
     def parse_message(message_field, _request_iterator, _signal: Signal):
         debug(f"Starting parse_message for message_field: {message_field}")
-        all_buffer: Union[bytes, bytearray] = b''
+        # One piece alone is not copied. More pieces go into a BytesIO, whose `getvalue`
+        # gives its buffer without a second copy of the content.
+        first: bytes = b''
+        content: typing.Optional[io.BytesIO] = None
+        size = 0
+        limit: int = Enviroment.max_inline_size if max_inline_size is None else max_inline_size
+
+        def add(piece: bytes) -> None:
+            nonlocal first, content, size
+            if not piece:  # A marker has no content.
+                return
+            if size + len(piece) > limit:
+                raise MessageTooLarge(
+                    'bee-rpc: the message to parse in memory has more than %d bytes.' % limit)
+            if not size:
+                first = piece
+            else:
+                if content is None:
+                    content = io.BytesIO()
+                    content.write(first)
+                    first = b''
+                content.write(piece)
+            size += len(piece)
+
         in_block: typing.Optional[str] = None
         # The open blocks that we do not hold, and where the content of each one starts.
         received: List[typing.Tuple[str, int]] = []
@@ -820,8 +847,9 @@ def parse_from_buffer(
             if control is None or not control.asked_for(block_id):
                 return
             hasher = Enviroment.hash_factory()
-            with memoryview(all_buffer) as content:
-                hasher.update(content[start:])
+            with memoryview(first) if content is None else content.getbuffer() as view, \
+                    view[start:] as tail:
+                hasher.update(tail)
             if hasher.hexdigest() != block_id:
                 raise BlockIdMismatch(
                     'bee-rpc: block %s was deleted after the request for its skip, and the '
@@ -848,24 +876,27 @@ def parse_from_buffer(
                     debug("Reading existing blocks")
                     for piece in read_block(block_id=block_id):
                         if type(piece) is bytes:
-                            all_buffer = _add_piece(all_buffer, piece)
+                            add(piece)
                     continue
                 else:
-                    received.append((block_id, len(all_buffer)))
+                    received.append((block_id, size))
 
             if not in_block:
                 debug(f"Adding chunk of size {len(b.chunk)}")
-                all_buffer = _add_piece(all_buffer, b.chunk)
-                debug(f"Total buffer size: {len(all_buffer)}")
+                add(b.chunk)
+                debug(f"Total buffer size: {size}")
 
         while received:  # The end marker of the outermost block does not come here.
             check_received()
+        all_buffer: bytes = first
+        if content is not None:
+            all_buffer = content.getvalue()
+            content.close()
+        first = b''
         debug(f"Finished accumulating buffer. Total size: {len(all_buffer)}")
         if len(all_buffer) == 0:
             debug("Empty buffer, raising EmptyBufferException")
             raise EmptyBufferException()
-        # protobuf 4 does not parse a bytearray, and copies a memoryview. No copy for bytes.
-        all_buffer = bytes(all_buffer)
         if message_field is str:
             debug("Converting buffer to string")
             return all_buffer.decode('utf-8')
@@ -879,11 +910,12 @@ def parse_from_buffer(
             try:
                 return message_field(all_buffer)
             except Exception as e:
-                debug(f"Error converting buffer: {str(e)}")
+                # The text of `e` can have the content, so it is not in the trace or the error.
+                error = '%s on %d bytes' % (type(e).__name__, len(all_buffer))
+                debug(f"Error converting buffer: {error}")
                 raise Exception(
                     'gRPCbb error -> Parse message error: some primitive type message not supported for contain '
-                    'partition ' + str(
-                        message_field) + str(e))
+                    'partition ' + str(message_field) + ' ' + error) from None
 
     def save_to_dir(_request_iterator, _signal) -> str:
         debug("Starting save_to_dir")
@@ -1091,7 +1123,7 @@ def serialize_to_buffer(
 
         if len(indices) == 1:  # Only 've {0: bytes}
             first_message = next(message_iterator)  # Extract the first message to send.
-            debug(f"First message: {first_message}")
+            debug(f"First message: {_type_and_size(first_message)}")
             if type(first_message) is Dir and first_message.type != bytes:  # If the message is Dir and it's not bytes
                 indices.update({1: first_message.type})
                 debug(f"first_message is a Dir, indices updated: {indices}")
@@ -1140,8 +1172,8 @@ def serialize_to_buffer(
             _head: buffer_pb2.Buffer.Head = None,
             _mem_manager=Enviroment.mem_manager,
     ) -> Generator[buffer_pb2.Buffer, None, None]:
-        debug(f"Sending message: {_message}")
         message_bytes = message_to_bytes(message=_message)
+        debug(f"Sending message: {type(_message).__name__} of {len(message_bytes)} bytes")
         if len(message_bytes) < CHUNK_SIZE and (
                 not isinstance(_message, Message) or
                 isinstance(_message, Message) and not contain_blocks(message=_message)
@@ -1192,7 +1224,7 @@ def serialize_to_buffer(
 
     def payload() -> Generator[buffer_pb2.Buffer, None, None]:
         for message in message_iterator:
-            debug(f"Processing message: {message}") # Log each message being processed
+            debug(f"Processing message: {_type_and_size(message)}")
             if type(message) is Dir:
                 debug(f"Message is a Dir, sending file: {message.dir}")
                 yield from send_file(
@@ -1203,7 +1235,7 @@ def serialize_to_buffer(
                     _signal=signal
                 )
             else:
-                debug(f"Message is not a Dir, sending message: {message}")
+                debug(f"Message is not a Dir, sending message: {_type_and_size(message)}")
                 yield from send_message(
                     _signal=signal,
                     _message=message,
@@ -1242,9 +1274,12 @@ def client_grpc(
         indices_serializer: Union[Message, Dict[int, Union[Type[bytes], Message]]] = None,
         mem_manager=None,
         debug: Callable[[str], None]=lambda s: None,
-        block_skip: bool = False
+        block_skip: bool = False,
+        max_inline_size: typing.Optional[int] = None
 ):  # indice: method
-    """`block_skip` opts this call into reverse-direction block skipping.
+    """`max_inline_size` is the limit of `parse_from_buffer` for the response.
+
+    `block_skip` opts this call into reverse-direction block skipping.
 
     It is off by default because it changes the shape of the request direction:
     the request generator can no longer end as soon as the input is serialized,
@@ -1283,7 +1318,8 @@ def client_grpc(
                 signal=signal,
                 indices=indices_parser,
                 partitions_message_mode=partitions_message_mode_parser,
-                debug=debug
+                debug=debug,
+                max_inline_size=max_inline_size
             )
         finally:
             _close_call(responses)
@@ -1325,7 +1361,8 @@ def client_grpc(
             indices=indices_parser,
             partitions_message_mode=partitions_message_mode_parser,
             debug=debug,
-            control=control
+            control=control,
+            max_inline_size=max_inline_size
         )
     finally:
         # Reached on normal exhaustion, on an exception, and on the caller

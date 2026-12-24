@@ -81,8 +81,15 @@ Steps 3 and 4 are best-effort: a sender that ignores the request transmits the b
 A block can contain blocks. A block of this type is stored as a multiblock directory: `_.json`, the parts, and `wbp.bin` (the object with block pointers).
 
 - `block_depth` (in `modify_env`) sets how many levels of blocks a sender frames. With `1`, the sender sends the content of each block flat. With more, it also sends the start and end markers of the blocks inside. The `previous_lengths_position` of a marker is always relative to the block that contains it.
+- A block with no `previous_lengths_position` holds the last fields of the object. Only empty parts can come after it: a receive to a directory rejects other content there. No pointer can replace that block, so `wbp.bin` has its content.
 - A receiver reads any depth up to `client.MAX_BLOCK_NESTING`, independently of its own `block_depth`. It stores each block in the form that it gets: a directory if the stream frames blocks inside it, a single file if not. Thus, upgrade the receivers before you increase `block_depth` on the senders. An older receiver cannot read a nested stream.
 - The receiver calculates the hash of the expansion of each block and compares it with the block id. If the two are different, it does not store the block and the parse fails. If the receiver already has a nested block, it uses its own copy of that block to calculate the hash of the block that contains it.
+
+### Memory limits
+
+`parse_from_buffer` holds a message in memory only when the caller asks for a parsed message. That content, with the content of the blocks that the receiver already has, cannot be more than `max_inline_size` (default: `MAX_INLINE_SIZE`, 256 MiB). A larger message raises `MessageTooLarge`. Set the limit with `modify_env(max_inline_size=...)`, or for one call with the `max_inline_size` argument of `parse_from_buffer` and `client_grpc`. The limit counts the bytes of the content, not the memory of the parsed message. A message of large fields uses approximately two times its content at the peak. A message of many small fields uses much more: 16 MiB of empty sub-messages can use more than 1 GiB. Receive a larger message as a directory (`partitions_message_mode=False`), which has no limit.
+
+`read_bee_file` does not read a frame of more than `MAX_FRAME_SIZE` (4 MiB). The traces of `debug` give the type and the size of a message, not its content.
 
 ### Blocks in the files of the application
 
