@@ -918,9 +918,18 @@ def parse_from_buffer(
                     'partition ' + str(message_field) + ' ' + error) from None
 
     def save_to_dir(_request_iterator, _signal) -> str:
+        """A receive that fails removes its directory. The blocks that it stored stay."""
         debug("Starting save_to_dir")
         dirname = generate_random_dir()
         debug(f"Temporary directory created: {dirname}")
+        try:
+            return write_to_dir(dirname, _request_iterator, _signal)
+        except BaseException as e:
+            debug(f"Exception in save_to_dir: {str(e)}, removing directory {dirname}")
+            _remove(dirname)
+            raise
+
+    def write_to_dir(dirname: str, _request_iterator, _signal) -> str:
         _i: int = 1
         _json: List[Union[int, typing.Tuple[str, List[int]]]] = []
         try:
@@ -946,11 +955,6 @@ def parse_from_buffer(
             debug("StopIteration in save_to_dir")
             pass
 
-        except Exception as e:
-            debug(f"Exception in save_to_dir: {str(e)}, removing directory {dirname}")
-            remove_dir(dir=dirname)
-            raise e
-
         if len(_json) < 2:
             debug("Single file detected, converting to standalone file")
             filename: str = generate_random_file()
@@ -960,7 +964,6 @@ def parse_from_buffer(
                 return filename
             except FileNotFoundError:
                 debug(f"Error: File {dirname}/1 not found")
-                remove_file(file=filename)
                 raise Exception('gRPCbb error: on save_to_dir function, the only file had no name 1')
         else:
             debug(f"Writing metadata to {dirname}/{METADATA_FILE_NAME}")
