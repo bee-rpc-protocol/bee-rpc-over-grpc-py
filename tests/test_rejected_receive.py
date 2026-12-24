@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""A rejected receive to a directory leaves the cache and the block store as they were.
+"""A receive to a directory that fails leaves nothing in the cache.
 
-It removes its directory and the blocks that it stored. It does not remove a block that the
-receiver had before, or that a different receive uses.
+It removes its directory. The blocks that it stored stay in the block folder.
 
 Run:  python -m pytest tests/test_rejected_receive.py
 """
@@ -13,7 +12,7 @@ import unittest
 from unittest import mock
 
 from bee_rpc import buffer_pb2, client
-from bee_rpc.client import copy_to_block_dir, parse_from_buffer
+from bee_rpc.client import parse_from_buffer
 from bee_rpc.utils import BlockIdMismatch, Enviroment, modify_env
 
 # Content after a block with no positions: `generate_wbp_file` rejects the directory.
@@ -52,16 +51,13 @@ class RejectedReceive(unittest.TestCase):
         modify_env(cache_dir=self.root + os.sep, block_dir=blocks)
         os.makedirs(Enviroment.cache_dir, exist_ok=True)
 
-    def _tree(self) -> list:
-        return sorted(os.path.relpath(os.path.join(path, name), self.root)
-                      for path, directories, files in os.walk(self.root)
+    def _cache(self) -> list:
+        return sorted(os.path.relpath(os.path.join(path, name), Enviroment.cache_dir)
+                      for path, directories, files in os.walk(Enviroment.cache_dir)
                       for name in directories + files)
 
-    def _has(self, identifier: str) -> bool:
-        return os.path.exists(Enviroment.block_dir + identifier)
-
     @staticmethod
-    def _receive(buffers, mode: bool = False):
+    def _receive(buffers):
         head = buffer_pb2.Buffer(head=buffer_pb2.Buffer.Head(index=1), chunk=b'first')
 
         def stream():
@@ -73,86 +69,49 @@ class RejectedReceive(unittest.TestCase):
                     # A copy: the receive changes the end marker that it gets.
                     yield buffer_pb2.Buffer.FromString(item.SerializeToString())
 
-        result, = parse_from_buffer(stream(), indices={1: bytes if mode else buffer_pb2.Buffer},
-                                    partitions_message_mode=mode)
+        result, = parse_from_buffer(stream(), indices={1: buffer_pb2.Buffer},
+                                    partitions_message_mode=False)
         return result
 
-    def _rejected(self, buffers, error: str = 'Invalid block'):
+    def _check_nothing_left(self, buffers, blocks: list, error: str = 'Invalid block'):
+        """The receive fails, the cache is as before and `blocks` are in the block folder."""
+        before = self._cache()
         with self.assertRaisesRegex(Exception, error):
             self._receive(buffers)
-
-    def _check_nothing_left(self, buffers, error: str = 'Invalid block'):
-        before = self._tree()
-        self._rejected(buffers, error)
-        self.assertEqual(self._tree(), before)
+        self.assertEqual(self._cache(), before)
+        self.assertEqual(sorted(os.listdir(Enviroment.block_dir)), sorted(blocks))
 
     def test_the_directory_is_rejected(self):
-        self._check_nothing_left(LEAF_BLOCK + [AFTER, END])
+        self._check_nothing_left(LEAF_BLOCK + [AFTER, END], [LEAF])
 
     def test_a_nested_block_is_rejected_with_the_directory(self):
-        self._check_nothing_left(OUTER_BLOCK + [AFTER, END])
+        self._check_nothing_left(OUTER_BLOCK + [AFTER, END], [OUTER, LEAF])
 
     def test_the_block_around_a_stored_block_has_a_wrong_id(self):
         buffers = block(block_id(b'other'), chunk(b'outer:'), *LEAF_BLOCK)
         with self.assertRaises(BlockIdMismatch):
             self._receive(buffers + [END])
-        self.assertEqual(os.listdir(Enviroment.block_dir), [])
-        self.assertEqual(os.listdir(Enviroment.cache_dir), [])
+        self.assertEqual(self._cache(), [])
+        self.assertEqual(os.listdir(Enviroment.block_dir), [LEAF])
 
     def test_the_stream_fails_after_a_block(self):
         def fail():
             raise RuntimeError('connection lost')
 
-        self._check_nothing_left(LEAF_BLOCK + [fail], 'connection lost')
+        self._check_nothing_left(LEAF_BLOCK + [fail], [LEAF], 'connection lost')
 
     def test_the_metadata_cannot_be_written(self):
         with mock.patch.object(client.json, 'dump', side_effect=OSError('disk full')):
-            self._check_nothing_left(LEAF_BLOCK + [END], 'disk full')
+            self._check_nothing_left(LEAF_BLOCK + [END], [LEAF], 'disk full')
 
     def test_the_single_file_cannot_be_moved(self):
         with mock.patch.object(client.shutil, 'move', side_effect=OSError('disk full')):
-            self._check_nothing_left([END], 'disk full')
+            self._check_nothing_left([END], [], 'disk full')
 
-    def test_a_block_from_before_stays(self):
+    def test_an_earlier_directory_stays(self):
         self._receive(OUTER_BLOCK + [END])
-        self._check_nothing_left(OUTER_BLOCK + [AFTER, END])
-        self.assertTrue(self._has(OUTER) and self._has(LEAF))
-
-    def test_a_block_that_a_different_receive_uses_stays(self):
-        results = []
-        self._rejected(OUTER_BLOCK + [
-            lambda: results.append(self._receive(block(OUTER) + [END])), AFTER, END])
-        self.assertTrue(self._has(OUTER) and self._has(LEAF))
-        self.assertEqual(len(results), 1)
-
-    def test_a_block_stays_until_the_last_receive_that_uses_it_fails(self):
-        def second():
-            self._rejected(LEAF_BLOCK + [AFTER, END])
-            self.assertTrue(self._has(LEAF))  # The first receive still uses it.
-
-        self._check_nothing_left(LEAF_BLOCK + [second, AFTER, END])
-
-    def test_the_second_receive_removes_the_block_of_a_failed_one(self):
-        def first_in_progress():
-            # The second receive finds the block, and then the first one fails before it.
-            self._rejected(LEAF_BLOCK + [
-                lambda: self.assertTrue(self._has(LEAF)), AFTER, END])
-
-        self._check_nothing_left(LEAF_BLOCK + [first_in_progress, AFTER, END])
-
-    def test_a_block_that_the_application_stores_stays(self):
-        path = os.path.join(self.root, 'leaf')
-        with open(path, 'wb') as f:
-            f.write(b'leaf')
-        self._rejected(LEAF_BLOCK + [lambda: copy_to_block_dir(LEAF, path), AFTER, END])
-        self.assertTrue(self._has(LEAF))
-
-    def test_a_read_in_memory_does_not_keep_the_block(self):
-        messages = []
-        self._check_nothing_left(LEAF_BLOCK + [
-            lambda: messages.append(self._receive(block(LEAF) + [END], mode=True)),
-            AFTER, END])
-        self.assertEqual(len(messages), 1)
+        self._check_nothing_left(OUTER_BLOCK + [AFTER, END], [OUTER, LEAF])
+        self.assertNotEqual(self._cache(), [])
 
 
 if __name__ == '__main__':

@@ -15,7 +15,6 @@ from google.protobuf.message import DecodeError, Message
 
 from bee_rpc import buffer_pb2
 from bee_rpc.block_driver import generate_wbp_file, WITHOUT_BLOCK_POINTERS_FILE_NAME, METADATA_FILE_NAME
-from bee_rpc.block_use import BlockUses, keep_block, remove_path
 from bee_rpc.control import StreamControl
 from bee_rpc.reader import read_block, read_multiblock_directory, read_from_registry, block_exists, read_bee_file
 from bee_rpc.utils import Enviroment, MAX_DIR, Signal, EmptyBufferException, Dir, CHUNK_SIZE, \
@@ -121,14 +120,12 @@ def copy_block_if_exists(buffer: bytes, directory: str,
 
 
 def move_to_block_dir(file_hash: str, file_path: str) -> bool:
-    keep_block(file_hash)  # Before the check: a rejected receive must not remove it.
     if not block_exists(block_id=file_hash) and os.path.isfile(file_path):
         try:
             # Use a filesystem-specific method to move the file without reading or writing the contents
             # (e.g. link() and unlink() on Unix-like systems) for improved performance.
             destination_path = os.path.join(Enviroment.block_dir, file_hash)
             os.rename(file_path, destination_path)
-            keep_block(file_hash)
             return True
         except Exception as e:
             raise Exception('gRPCbb error creating block, file could not be moved: ' + str(e))
@@ -136,7 +133,6 @@ def move_to_block_dir(file_hash: str, file_path: str) -> bool:
 
 
 def copy_to_block_dir(file_hash: str, file_path: str) -> bool:
-    keep_block(file_hash)  # Before the check: a rejected receive must not remove it.
     if not block_exists(block_id=file_hash) and os.path.isfile(file_path):
         try:
             destination_path = os.path.join(Enviroment.block_dir, file_hash)
@@ -153,7 +149,6 @@ def copy_to_block_dir(file_hash: str, file_path: str) -> bool:
                     dst.flush()
                     os.fsync(dst.fileno())
                 os.replace(tmp, destination_path)
-                keep_block(file_hash)
             except BaseException:
                 if os.path.exists(tmp):
                     try:
@@ -372,7 +367,6 @@ def save_block_content(
         block_buffer: buffer_pb2.Buffer,
         block_id: str,
         buffer_iterator,
-        uses: BlockUses,
         signal: Signal = None,
         debug: Callable[[str], None] = lambda s: None,
         hashers: typing.Sequence = (),
@@ -412,8 +406,7 @@ def save_block_content(
                     _json=_json,
                     prev=prev,
                     debug=debug,
-                    hashers=hashers,
-                    uses=uses
+                    hashers=hashers
             ):
                 break
             prev = None
@@ -438,11 +431,21 @@ def save_block_content(
                     inherited = None
                 generate_wbp_file(tmp, inherited=inherited, debug=debug)
 
-        uses.store(ready, block_id)
+        if block_exists(block_id):  # Written meanwhile by another stream.
+            _remove(ready)
+        else:
+            os.replace(ready, final)
     except BaseException:
-        remove_path(ready)
-        remove_path(tmp)
+        _remove(ready)
+        _remove(tmp)
         raise
+
+
+def _remove(path: str):
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+    elif os.path.exists(path):
+        os.remove(path)
 
 
 def save_chunks_to_block(
@@ -455,12 +458,7 @@ def save_chunks_to_block(
         ]] = None,
         debug: Callable[[str], None] = lambda s: None,
         hashers: typing.Sequence = (),
-        uses: typing.Optional[BlockUses] = None,
 ):
-    """`uses` is the receive that this block is part of. Without it, the block stays."""
-    own_uses: bool = uses is None
-    if own_uses:
-        uses = BlockUses()
     try:
         debug("Save chunks to block ...")
         block_id: typing.Optional[str] = block_id_from_pointer(block_buffer.block)
@@ -473,7 +471,7 @@ def save_chunks_to_block(
             _json.append(
                 (block_id, list(block_buffer.block.previous_lengths_position))
             )
-        if not uses.use(block_id):  # Second comprobation of that.
+        if not block_exists(block_id):  # Second comprobation of that.
             debug(f"The block {block_id} does not exists, saving it.")
             save_block_content(
                 block_buffer=block_buffer,
@@ -482,7 +480,6 @@ def save_chunks_to_block(
                 signal=signal,
                 debug=debug,
                 hashers=hashers,
-                uses=uses,
             )
         else:
             debug(f"The block {block_id} does exists, skipping all the block buffer.")
@@ -501,9 +498,6 @@ def save_chunks_to_block(
     except Exception as e:
         debug(f"Exception saving chunks to block {_json}: {e}")
         raise e
-    finally:
-        if own_uses:
-            uses.keep()
 
 
 def save_chunks_to_file(
@@ -517,7 +511,6 @@ def save_chunks_to_file(
     prev: typing.Optional[bytes] = None,
     debug: Callable[[str], None] = lambda s: None,
     hashers: typing.Sequence = (),
-    uses: typing.Optional[BlockUses] = None,
 ) -> bool:
     debug(f"Save chunks to file {filename} ...")
     if not signal: signal = Signal(exist=False)
@@ -540,8 +533,7 @@ def save_chunks_to_file(
                         signal=signal,
                         _json=_json,
                         debug=debug,
-                        hashers=hashers,
-                        uses=uses
+                        hashers=hashers
                     )
                     return False
                 f.write(buffer.chunk)
@@ -735,7 +727,6 @@ def parse_from_buffer(
 
     def parser_iterator(
             request_iterator_obj,
-            uses: BlockUses,
             signal_obj: Signal = None,
             blocks: List[str] = None
     ) -> Generator[buffer_pb2.Buffer, None, None]:
@@ -792,7 +783,7 @@ def parse_from_buffer(
                     else:
                         blocks.append(block_hash)
 
-                    if uses.use(block_hash):
+                    if block_exists(block_hash):
                         # Send the sub-buffer stop signal: tell the peer not to
                         # bother sending the body of a block we already hold.
                         signal_block_buffer_stream(block_hash, control=control)
@@ -801,8 +792,7 @@ def parse_from_buffer(
                     for block_chunk in parser_iterator(
                             request_iterator_obj=request_iterator_obj,
                             signal_obj=signal_obj,
-                            blocks=blocks,
-                            uses=uses
+                            blocks=blocks
                     ):
                         yield block_chunk
 
@@ -821,14 +811,6 @@ def parse_from_buffer(
                 break
 
     def parse_message(message_field, _request_iterator, _signal: Signal):
-        # It stores no block. It can read a pending one, which then has to stay until here.
-        uses = BlockUses()
-        try:
-            return read_message(message_field, _request_iterator, _signal, uses)
-        finally:
-            uses.drop()
-
-    def read_message(message_field, _request_iterator, _signal: Signal, uses: BlockUses):
         debug(f"Starting parse_message for message_field: {message_field}")
         # One piece alone is not copied. More pieces go into a BytesIO, whose `getvalue`
         # gives its buffer without a second copy of the content.
@@ -876,7 +858,6 @@ def parse_from_buffer(
         for b in parser_iterator(
                 request_iterator_obj=_request_iterator,
                 signal_obj=_signal,
-                uses=uses,
         ):
             if b.HasField('block'):
                 block_id: str = get_hash_from_block(block=b.block)
@@ -889,7 +870,7 @@ def parse_from_buffer(
                 elif received and received[-1][0] == block_id:
                     # Its end marker, also if another call stored the block in the meantime.
                     check_received()
-                elif uses.use(block_id):
+                elif block_exists(block_id=block_id):
                     debug(f"Entering existing block {block_id}")
                     in_block = block_id
                     debug("Reading existing blocks")
@@ -937,22 +918,18 @@ def parse_from_buffer(
                     'partition ' + str(message_field) + ' ' + error) from None
 
     def save_to_dir(_request_iterator, _signal) -> str:
-        """A rejected receive removes its directory and the blocks that only it uses."""
+        """A receive that fails removes its directory. The blocks that it stored stay."""
         debug("Starting save_to_dir")
         dirname = generate_random_dir()
         debug(f"Temporary directory created: {dirname}")
-        uses = BlockUses()
         try:
-            result: str = write_to_dir(dirname, _request_iterator, _signal, uses)
+            return write_to_dir(dirname, _request_iterator, _signal)
         except BaseException as e:
             debug(f"Exception in save_to_dir: {str(e)}, removing directory {dirname}")
-            remove_path(dirname)
-            uses.drop()
+            _remove(dirname)
             raise
-        uses.keep()
-        return result
 
-    def write_to_dir(dirname: str, _request_iterator, _signal, uses: BlockUses) -> str:
+    def write_to_dir(dirname: str, _request_iterator, _signal) -> str:
         _i: int = 1
         _json: List[Union[int, typing.Tuple[str, List[int]]]] = []
         try:
@@ -964,13 +941,11 @@ def parse_from_buffer(
                         filename=dirname + '/' + str(_i),
                         buffer_iterator=parser_iterator(
                             request_iterator_obj=_request_iterator,
-                            signal_obj=_signal,
-                            uses=uses
+                            signal_obj=_signal
                         ),
                         signal=_signal,
                         _json=_json,
-                        debug=debug,
-                        uses=uses
+                        debug=debug
                 ):
                     debug(f"save_chunks_to_file signaled completion for part {_i}")
                     break

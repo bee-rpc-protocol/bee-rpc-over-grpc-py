@@ -85,9 +85,9 @@ A block can contain blocks. A block of this type is stored as a multiblock direc
 - A receiver reads any depth up to `client.MAX_BLOCK_NESTING`, independently of its own `block_depth`. It stores each block in the form that it gets: a directory if the stream frames blocks inside it, a single file if not. Thus, upgrade the receivers before you increase `block_depth` on the senders. An older receiver cannot read a nested stream.
 - The receiver calculates the hash of the expansion of each block and compares it with the block id. If the two are different, it does not store the block and the parse fails. If the receiver already has a nested block, it uses its own copy of that block to calculate the hash of the block that contains it.
 
-### Rejected receives
+### Failed receives
 
-A receive to a directory that fails removes its directory and the blocks that it stored. A block stays if it was in the store before, or if a different receive that succeeded uses it. A block that a different receive in progress uses stays until that receive ends. `copy_to_block_dir`, `move_to_block_dir`, `split_block` and `block_use.keep_block` also keep a block. An application that refers to a block that a receive in progress stored must call `keep_block`. This applies to the calls in one process: the library does not see the calls of another process that uses the same `block_dir`.
+A receive to a directory that fails removes its directory from the cache. The blocks that it stored stay in the block folder. Each one is complete and has the content that its id names. The library does not remove them, because a different process or call that uses the same `block_dir` can need them.
 
 ### Memory limits
 

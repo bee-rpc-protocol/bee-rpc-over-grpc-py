@@ -25,7 +25,6 @@ from random import randint
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
 from bee_rpc.block_driver import generate_wbp_file
-from bee_rpc.block_use import keep_block
 from bee_rpc.reader import read_block, block_exists
 from bee_rpc.utils import Enviroment, MAX_DIR, METADATA_FILE_NAME, CHUNK_SIZE, \
     BlockIdMismatch, locate_block
@@ -213,7 +212,6 @@ def split_block(
     left as it was in both cases.
     """
     final = Enviroment.block_dir + block_id
-    keep_block(block_id)  # A rejected receive must not remove a block that is split.
     location = locate_block(block_id)
     if location is not None and location.path != final:
         return False
