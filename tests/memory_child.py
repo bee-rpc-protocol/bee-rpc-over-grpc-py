@@ -8,9 +8,10 @@ import json
 import os
 import sys
 
-from bee_rpc import buffer_pb2
+from bee_rpc import block_builder, buffer_pb2
 from bee_rpc.client import parse_from_buffer
-from bee_rpc.utils import MessageTooLarge, modify_env
+from bee_rpc.utils import MessageTooLarge, WITHOUT_BLOCK_POINTERS_FILE_NAME, block_pointer, \
+    encode_bytes, modify_env
 
 MIB = 1024 * 1024
 LIMIT = 16 * MIB
@@ -59,6 +60,34 @@ def under_the_limit(size: int, root: str) -> dict:
                                      partitions_message_mode=True))
     # HasField, not the field or ByteSize: those make copies.
     return {'read': message.HasField('chunk')}
+
+
+def to_a_directory(size: int, root: str) -> dict:
+    """A part of `size` MiB, then a block, saved to a directory with its `wbp.bin`."""
+    path = os.path.join(root, 'content')
+    with open(path, 'wb') as f:
+        f.write(b'z' * 4096)
+    block_hash, _ = block_builder.create_block(file_path=path, copy=True)
+    block_id = block_hash.hex()
+
+    def buffers():
+        # A Buffer whose field 1 (`chunk`) is the block, and then `size` MiB in the field 7,
+        # which the class does not know.
+        content = 4096
+        marker = buffer_pb2.Buffer.Block(hashes=block_pointer(block_id).hashes,
+                                         previous_lengths_position=[1])
+        yield buffer_pb2.Buffer(head=buffer_pb2.Buffer.Head(index=1),
+                                chunk=b'\x0a' + encode_bytes(content))
+        yield buffer_pb2.Buffer(block=marker)
+        yield buffer_pb2.Buffer(block=marker)
+        yield buffer_pb2.Buffer(chunk=b'\x3a' + encode_bytes(size * MIB))
+        for i in range(size):
+            yield buffer_pb2.Buffer(chunk=b'x' * MIB)
+        yield buffer_pb2.Buffer(separator=True)
+
+    result = next(parse_from_buffer(buffers(), indices={1: buffer_pb2.Buffer},
+                                    partitions_message_mode=False))
+    return {'wbp': os.path.getsize(os.path.join(result.dir, WITHOUT_BLOCK_POINTERS_FILE_NAME))}
 
 
 if __name__ == '__main__':

@@ -46,6 +46,13 @@ class BoundedMemory(unittest.TestCase):
         self.assertTrue(result['read'])
         self.assertLess(result['growth'], 2 * 64 * MIB + 24 * MIB)
 
+    def test_a_receive_to_a_directory_has_a_fixed_peak(self):
+        small, large = self._run('to_a_directory', 64), self._run('to_a_directory', 128)
+        for size, result in ((64, small), (128, large)):
+            self.assertGreater(result['wbp'], size * MIB)
+            self.assertLess(result['growth'], 32 * MIB)
+        self.assertLess(large['growth'] - small['growth'], 8 * MIB)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -81,6 +81,7 @@ Steps 3 and 4 are best-effort: a sender that ignores the request transmits the b
 A block can contain blocks. A block of this type is stored as a multiblock directory: `_.json`, the parts, and `wbp.bin` (the object with block pointers).
 
 - `block_depth` (in `modify_env`) sets how many levels of blocks a sender frames. With `1`, the sender sends the content of each block flat. With more, it also sends the start and end markers of the blocks inside. The `previous_lengths_position` of a marker is always relative to the block that contains it.
+- A block with no `previous_lengths_position` holds whole fields of the object, for example the last fields of a message. `wbp.bin` does not have the content of that block, and has no pointer in its place. `_.json` names the block.
 - A receiver reads any depth up to `client.MAX_BLOCK_NESTING`, independently of its own `block_depth`. It stores each block in the form that it gets: a directory if the stream frames blocks inside it, a single file if not. Thus, upgrade the receivers before you increase `block_depth` on the senders. An older receiver cannot read a nested stream.
 - The receiver calculates the hash of the expansion of each block and compares it with the block id. If the two are different, it does not store the block and the parse fails. If the receiver already has a nested block, it uses its own copy of that block to calculate the hash of the block that contains it.
 
