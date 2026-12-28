@@ -19,7 +19,7 @@ from bee_rpc.control import StreamControl
 from bee_rpc.reader import read_block, read_multiblock_directory, read_from_registry, block_exists, read_bee_file
 from bee_rpc.utils import Enviroment, MAX_DIR, Signal, EmptyBufferException, Dir, CHUNK_SIZE, \
     block_id_from_pointer, is_repeated_message_field, resolve_hash_types, HashTypeError, BlockIdMismatch, \
-    MessageTooLarge
+    MessageTooLarge, DiskLimit
 
 
 ## Block driver ##
@@ -370,6 +370,7 @@ def save_block_content(
         signal: Signal = None,
         debug: Callable[[str], None] = lambda s: None,
         hashers: typing.Sequence = (),
+        limit: typing.Optional[DiskLimit] = None,
 ):
     """Store one block, in the form its stream had.
 
@@ -406,7 +407,8 @@ def save_block_content(
                     _json=_json,
                     prev=prev,
                     debug=debug,
-                    hashers=hashers
+                    hashers=hashers,
+                    limit=limit
             ):
                 break
             prev = None
@@ -422,14 +424,13 @@ def save_block_content(
             os.replace(tmp + '/1', ready)
             shutil.rmtree(tmp)
         else:
-            with open(tmp + '/' + METADATA_FILE_NAME, 'w') as f:
-                json.dump(_json, f)
+            _write_metadata(tmp, _json, limit)
             if not Enviroment.skip_wbp_generation:
                 try:
                     inherited = resolve_hash_types(block_buffer.block)
                 except HashTypeError:
                     inherited = None
-                generate_wbp_file(tmp, inherited=inherited, debug=debug)
+                generate_wbp_file(tmp, inherited=inherited, debug=debug, limit=limit)
 
         if block_exists(block_id):  # Written meanwhile by another stream.
             _remove(ready)
@@ -439,6 +440,20 @@ def save_block_content(
         _remove(ready)
         _remove(tmp)
         raise
+
+
+def _marker_size(entry) -> int:
+    """The bytes that a block entry adds to `_.json`, its separator included."""
+    return len(json.dumps(entry)) + 2
+
+
+def _write_metadata(dirname: str, _json: list, limit: typing.Optional[DiskLimit]):
+    if limit and limit.limit is not None:
+        # The block entries are counted already, when their markers arrived.
+        limit.add(len(json.dumps(_json))
+                  - sum(_marker_size(e) for e in _json if type(e) is not int))
+    with open(dirname + '/' + METADATA_FILE_NAME, 'w') as f:
+        json.dump(_json, f)
 
 
 def _remove(path: str):
@@ -458,6 +473,7 @@ def save_chunks_to_block(
         ]] = None,
         debug: Callable[[str], None] = lambda s: None,
         hashers: typing.Sequence = (),
+        limit: typing.Optional[DiskLimit] = None,
 ):
     try:
         debug("Save chunks to block ...")
@@ -468,9 +484,12 @@ def save_chunks_to_block(
                 'pointer on the wire must carry its own.')
         debug(f"Save chunks to block {block_id} start")
         if _json:
-            _json.append(
-                (block_id, list(block_buffer.block.previous_lengths_position))
-            )
+            entry = (block_id, list(block_buffer.block.previous_lengths_position))
+            # Counted now, not when `_.json` is written: each marker also makes a part file,
+            # and a sender can send markers of blocks that have no content to count.
+            if limit and limit.limit is not None:
+                limit.add(_marker_size(entry))
+            _json.append(entry)
         if not block_exists(block_id):  # Second comprobation of that.
             debug(f"The block {block_id} does not exists, saving it.")
             save_block_content(
@@ -480,6 +499,7 @@ def save_chunks_to_block(
                 signal=signal,
                 debug=debug,
                 hashers=hashers,
+                limit=limit,
             )
         else:
             debug(f"The block {block_id} does exists, skipping all the block buffer.")
@@ -511,13 +531,15 @@ def save_chunks_to_file(
     prev: typing.Optional[bytes] = None,
     debug: Callable[[str], None] = lambda s: None,
     hashers: typing.Sequence = (),
+    limit: typing.Optional[DiskLimit] = None,
 ) -> bool:
     debug(f"Save chunks to file {filename} ...")
     if not signal: signal = Signal(exist=False)
     signal.wait()
     debug(f"Save chunks to the file {filename} start")
     try:
-        with open(filename, 'wb') as f:
+        with open(filename, 'wb') as file:
+            f = limit.writer(file) if limit else file
             signal.wait()
             if prev:
                 f.write(prev)
@@ -533,7 +555,8 @@ def save_chunks_to_file(
                         signal=signal,
                         _json=_json,
                         debug=debug,
-                        hashers=hashers
+                        hashers=hashers,
+                        limit=limit
                     )
                     return False
                 f.write(buffer.chunk)
@@ -659,10 +682,17 @@ def parse_from_buffer(
         debug: Callable[[str], None] = lambda s: None,
         control: typing.Optional[StreamControl] = None,
         max_inline_size: typing.Optional[int] = None,
+        max_dir_size: typing.Optional[int] = None,
 ):
     """`max_inline_size` is the most bytes of one message that is parsed in memory, the
     content of its blocks included. None: `Enviroment.max_inline_size`. A larger message
-    raises `MessageTooLarge`. A message that is saved to a directory has no limit.
+    raises `MessageTooLarge`.
+
+    `max_dir_size` is the most bytes that the receive writes to disk for one message that is
+    saved to a directory: its parts, the blocks that it stores, `wbp.bin` and `_.json`. A
+    block that is here already is not stored again, so it does not count as a block. None:
+    `Enviroment.max_dir_size`, which has no limit by default. A message that passes the limit
+    raises `MessageTooLarge` and leaves nothing in the cache.
 
     `control`, when given, turns block deduplication into a bandwidth saving
     rather than only a disk one: every time a block that already exists locally
@@ -922,14 +952,15 @@ def parse_from_buffer(
         debug("Starting save_to_dir")
         dirname = generate_random_dir()
         debug(f"Temporary directory created: {dirname}")
+        limit = DiskLimit(Enviroment.max_dir_size if max_dir_size is None else max_dir_size)
         try:
-            return write_to_dir(dirname, _request_iterator, _signal)
+            return write_to_dir(dirname, _request_iterator, _signal, limit)
         except BaseException as e:
             debug(f"Exception in save_to_dir: {str(e)}, removing directory {dirname}")
             _remove(dirname)
             raise
 
-    def write_to_dir(dirname: str, _request_iterator, _signal) -> str:
+    def write_to_dir(dirname: str, _request_iterator, _signal, limit: DiskLimit) -> str:
         _i: int = 1
         _json: List[Union[int, typing.Tuple[str, List[int]]]] = []
         try:
@@ -945,7 +976,8 @@ def parse_from_buffer(
                         ),
                         signal=_signal,
                         _json=_json,
-                        debug=debug
+                        debug=debug,
+                        limit=limit
                 ):
                     debug(f"save_chunks_to_file signaled completion for part {_i}")
                     break
@@ -968,12 +1000,11 @@ def parse_from_buffer(
                 raise Exception('gRPCbb error: on save_to_dir function, the only file had no name 1')
         else:
             debug(f"Writing metadata to {dirname}/{METADATA_FILE_NAME}")
-            with open(dirname + '/' + METADATA_FILE_NAME, 'w') as f:
-                json.dump(_json, f)
+            _write_metadata(dirname, _json, limit)
 
             if not Enviroment.skip_wbp_generation:
                 debug("Generating WBP file")
-                generate_wbp_file(dirname, debug=debug)
+                generate_wbp_file(dirname, debug=debug, limit=limit)
 
             return dirname  # separator break.
 
@@ -1279,9 +1310,11 @@ def client_grpc(
         mem_manager=None,
         debug: Callable[[str], None]=lambda s: None,
         block_skip: bool = False,
-        max_inline_size: typing.Optional[int] = None
+        max_inline_size: typing.Optional[int] = None,
+        max_dir_size: typing.Optional[int] = None
 ):  # indice: method
-    """`max_inline_size` is the limit of `parse_from_buffer` for the response.
+    """`max_inline_size` and `max_dir_size` are the limits of `parse_from_buffer` for the
+    response.
 
     `block_skip` opts this call into reverse-direction block skipping.
 
@@ -1323,7 +1356,8 @@ def client_grpc(
                 indices=indices_parser,
                 partitions_message_mode=partitions_message_mode_parser,
                 debug=debug,
-                max_inline_size=max_inline_size
+                max_inline_size=max_inline_size,
+                max_dir_size=max_dir_size
             )
         finally:
             _close_call(responses)
@@ -1366,7 +1400,8 @@ def client_grpc(
             partitions_message_mode=partitions_message_mode_parser,
             debug=debug,
             control=control,
-            max_inline_size=max_inline_size
+            max_inline_size=max_inline_size,
+            max_dir_size=max_dir_size
         )
     finally:
         # Reached on normal exhaustion, on an exception, and on the caller

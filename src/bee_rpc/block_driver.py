@@ -7,7 +7,7 @@ from bee_rpc.validate_lengths_tree import validate_lengths_tree
 from bee_rpc.utils import METADATA_FILE_NAME, WITHOUT_BLOCK_POINTERS_FILE_NAME, Enviroment, \
     create_lengths_tree, encode_bytes, get_varint_at_position, get_pruned_block_length, \
     block_pointer, block_pointer_length, expanded_index, expanded_starts, \
-    BlockLocation, locate_block, CHUNK_SIZE
+    BlockLocation, DiskLimit, locate_block, CHUNK_SIZE
 
 
 def compute_wbp_lengths(
@@ -91,6 +91,7 @@ def generate_wbp_file(
         dirname: str,
         inherited: Optional[Sequence[bytes]] = None,
         debug: Callable[[str], None] = lambda s: None,
+        limit: Optional[DiskLimit] = None,
 ):
     """Write the object with block pointers for an already-stored directory.
 
@@ -107,6 +108,8 @@ def generate_wbp_file(
 
     The parts and that block are copied by chunks: the memory that this uses does not grow
     with their size.
+
+    `limit`, when given, counts the bytes of that file. A receive uses it.
     """
     with open(dirname + '/' + METADATA_FILE_NAME, 'r') as f:
         _json: List[Union[
@@ -201,7 +204,8 @@ def generate_wbp_file(
         edits.setdefault(index, []).append((position - starts[index], value))
 
     debug("Write wbp file")
-    with open(dirname + '/' + WITHOUT_BLOCK_POINTERS_FILE_NAME, 'wb') as f:
+    with open(dirname + '/' + WITHOUT_BLOCK_POINTERS_FILE_NAME, 'wb') as file:
+        f = limit.writer(file) if limit else file
         for index, entry in enumerate(output):
             if type(entry) is bytes:
                 f.write(entry)
