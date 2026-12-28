@@ -20,7 +20,8 @@ MAX_FRAME_SIZE = 4 * CHUNK_SIZE
 WITHOUT_BLOCK_POINTERS_FILE_NAME = 'wbp.bin'
 METADATA_FILE_NAME = '_.json'
 # The most content that a message in memory can have, the content of the blocks included.
-# A directory (a `Dir`) has no limit. `modify_env(max_inline_size=...)` changes it.
+# This limit does not apply to a directory (a `Dir`): `max_dir_size` does.
+# `modify_env(max_inline_size=...)` changes it.
 MAX_INLINE_SIZE = 256 * 1024 * 1024  # 256 MiB
 
 HashTypes = typing.Tuple[bytes, ...]
@@ -205,6 +206,8 @@ class Enviroment(type):
     # content of each block flat. A receiver reads any depth (client.MAX_BLOCK_NESTING).
     block_depth = 1
     max_inline_size = MAX_INLINE_SIZE
+    # The most bytes that a receive writes to disk for one message. None: no limit.
+    max_dir_size: typing.Optional[int] = None
     skip_wbp_generation = False
     mem_manager = lambda len: MemManager(len=len)
     # What this node hashes with, and the identifier that follows from it. SHA3_256
@@ -232,13 +235,16 @@ def modify_env(
         block_dir:           typing.Optional[str]           = None,
         skip_wbp_generation: bool                           = False,
         resolve_block:       typing.Optional[typing.Callable[[str], typing.Optional[BlockLocation]]] = None,
-        max_inline_size:     typing.Optional[int]           = None
+        max_inline_size:     typing.Optional[int]           = None,
+        max_dir_size:        typing.Optional[int]           = None
 ):
     """Configure the environment. `hash_factory` selects the algorithm blocks are
     addressed by; `hash_type` selects one already registered, by its identifier.
     `resolve_block` gives the place of a block that is not in `block_dir`; a call
     without it keeps the function that is set. `max_inline_size` is the most bytes that
-    `parse_from_buffer` holds for one message in memory."""
+    `parse_from_buffer` holds for one message in memory. `max_dir_size` is the most bytes
+    that `parse_from_buffer` writes to disk for one message. A call without it keeps the
+    limit that is set."""
     if cache_dir: Enviroment.cache_dir = cache_dir + 'grpcbigbuffer/'
     if mem_manager: Enviroment.mem_manager = mem_manager
 
@@ -259,6 +265,36 @@ def modify_env(
     Enviroment.skip_wbp_generation = skip_wbp_generation
     if resolve_block is not None: Enviroment.resolve_block = resolve_block
     if max_inline_size is not None: Enviroment.max_inline_size = max_inline_size
+    if max_dir_size is not None: Enviroment.max_dir_size = max_dir_size
+
+
+class DiskLimit:
+    """Counts the bytes that the receive of one message writes. None: no limit."""
+
+    def __init__(self, limit: typing.Optional[int] = None) -> None:
+        self.limit = limit
+        self.size = 0
+
+    def add(self, length: int) -> None:
+        """Call it before the write. It raises `MessageTooLarge` if the limit is passed."""
+        if self.limit is not None and self.size + length > self.limit:
+            raise MessageTooLarge(
+                'bee-rpc: the message to save to disk needs more than %d bytes.' % self.limit)
+        self.size += length
+
+    def writer(self, file: typing.BinaryIO) -> '_LimitedWriter':
+        """`file`, with each `write` counted."""
+        return _LimitedWriter(file, self)
+
+
+class _LimitedWriter:
+    def __init__(self, file: typing.BinaryIO, limit: DiskLimit) -> None:
+        self._file = file
+        self._limit = limit
+
+    def write(self, data: bytes) -> int:
+        self._limit.add(len(data))
+        return self._file.write(data)
 
 
 def locate_block(block_id: str) -> typing.Optional[BlockLocation]:
