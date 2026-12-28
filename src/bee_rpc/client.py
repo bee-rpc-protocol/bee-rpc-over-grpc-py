@@ -961,6 +961,7 @@ def parse_from_buffer(
             try:
                 debug(f"Moving {dirname}/1 to {filename}")
                 shutil.move(dirname + '/1', filename)
+                _remove(dirname)  # Empty now: a peer must not leave one for each message.
                 return filename
             except FileNotFoundError:
                 debug(f"Error: File {dirname}/1 not found")

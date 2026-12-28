@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""A receive to a directory that fails leaves nothing in the cache.
+"""A receive to a directory leaves in the cache only what it gives.
 
-It removes its directory. The blocks that it stored stay in the block folder.
+A receive that fails removes its directory. The blocks that it stored stay in the block folder.
+A receive of a single file removes the directory too.
 
 Run:  python -m pytest tests/test_rejected_receive.py
 """
@@ -107,6 +108,12 @@ class RejectedReceive(unittest.TestCase):
     def test_the_single_file_cannot_be_moved(self):
         with mock.patch.object(client.shutil, 'move', side_effect=OSError('disk full')):
             self._check_nothing_left([END], [], 'disk full')
+
+    def test_a_single_file_leaves_only_the_file(self):
+        result = self._receive([END])
+        self.assertEqual(self._cache(), [os.path.relpath(result.dir, Enviroment.cache_dir)])
+        with open(result.dir, 'rb') as f:
+            self.assertEqual(f.read(), b'first')
 
     def test_an_earlier_directory_stays(self):
         self._receive(OUTER_BLOCK + [END])
